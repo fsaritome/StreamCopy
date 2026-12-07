@@ -67,8 +67,14 @@ moves it with its fast copy engine.
   synced; a PC never fetches them as they are.
 - Tested with hard resets of the receiver during uploads, downloads, deletes and recycle-bin moves, on Windows and
   Linux: both sides identical afterwards, deleted files stay deleted ([BENCHMARKS.md](BENCHMARKS.md)).
+- A crash of a Linux PC during a round: its state and cached listing carry a checksum and are flushed before they
+  replace the old ones; a damaged one is not used (a full listing, or no state for one round: nothing is deleted).
+- Guards (0.28): a round never deletes nearly a whole folder (90 % or more, from 20 files on) on either side without
+  the user's word; a folder that is missing or cannot be read is an error, never taken as empty; a file saved on the
+  PC while the round fetched a new version of it is kept; moves and conflict copies never replace a file.
 
 ## Open
 
 The agent as a user service on Linux; open-file locks on Linux; files on demand (placeholders); a size cap for the
-recycle bin; a crash of the PC side.
+recycle bin; a crash of a Windows PC during a round; a `--checksum` mode for files whose content changes without
+a new size or time; sync with a PC folder on FAT/exFAT (2 s file times).

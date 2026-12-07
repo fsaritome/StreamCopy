@@ -70,13 +70,17 @@ pub const MAGIC: &[u8; 4] = b"SCPY";
 /// then groups the same way), so the destination can map them to its own ids.
 /// 22: KIND_LIST ends with the files an interrupted job may have left without their data (n:u32, path:str*): the PC
 /// sends them again instead of taking them as synced.
-pub const VERSION: u16 = 22;
+/// 23: a sync push sends, after the PC's name, the version of each file it may replace on the receiver (n:u32, then
+/// path:str, kind:u8 (0 = nothing may be there, 1 = this version), size:u64, mtime:i64); the receiver leaves a file that
+/// differs (dest::LEFT_CHANGED) and the PC's next round makes a conflict copy.
+pub const VERSION: u16 = 24;
 pub const DEFAULT_PORT: u16 = 7788;
 
 pub const KIND_PUSH: u8 = 1;
 pub const KIND_DATA: u8 = 2;
 pub const KIND_PULL: u8 = 3;
-/// Asks a receiver about a (possibly detached) job: C→R session_id; R→C status, job state, [result].
+/// Asks a receiver about a (possibly detached) job: C→R sign-in (version 24), session_id; R→C
+/// status, job state, [result]. A job a signed-in user pushed is told only to that user.
 pub const KIND_STATUS: u8 = 4;
 
 /// Live receiver state for the sender's tuning: C→R session_id; R→C status, then a Feedback every ~1 s
@@ -219,6 +223,9 @@ pub const ENTRY_DIR: u8 = 0;
 pub const ENTRY_FILE: u8 = 1;
 /// A symbolic link (Unix sources only): no data, `link` holds the target as it was read (not resolved).
 pub const ENTRY_LINK: u8 = 2;
+/// Never on the wire (`get_manifest` refuses kinds above `ENTRY_LINK`): a destination's mark for an entry whose name
+/// this system cannot have. It is neither file, folder nor link, so nothing is written or changed for it.
+pub const ENTRY_REFUSED: u8 = 0xff;
 
 /// In `Entry::mode`: the Unix fields are set (a mode of 0o000 is a real mode, so it needs a flag of its own).
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -305,6 +312,34 @@ pub fn get_deletes(r: &mut impl Read) -> Result<Vec<Delete>> {
         bail!("too many deletes: {n}");
     }
     (0..n).map(|_| Ok(Delete { path: r.get_str()?, dir: r.get_u8()? != 0, size: r.get_u64()?, mtime: r.get_u64()? as i64 })).collect()
+}
+
+/// Sync push (protocol 23): what the PC expects to replace, per file (None = nothing may be there).
+pub fn put_expected(w: &mut impl Write, m: &std::collections::HashMap<String, Option<(u64, i64)>>) -> io::Result<()> {
+    w.put_u32(m.len() as u32)?;
+    for (p, v) in m {
+        w.put_str(p)?;
+        w.put_u8(v.is_some() as u8)?;
+        let (size, mtime) = v.unwrap_or((0, 0));
+        w.put_u64(size)?;
+        w.put_u64(mtime as u64)?;
+    }
+    Ok(())
+}
+
+pub fn get_expected(r: &mut impl Read) -> Result<std::collections::HashMap<String, Option<(u64, i64)>>> {
+    let n = r.get_u32()?;
+    if n > 10_000_000 {
+        bail!("too many expected versions: {n}");
+    }
+    let mut m = std::collections::HashMap::new();
+    for _ in 0..n {
+        let p = r.get_str()?;
+        let some = r.get_u8()? != 0;
+        let (size, mtime) = (r.get_u64()?, r.get_u64()? as i64);
+        m.insert(p, some.then_some((size, mtime)));
+    }
+    Ok(m)
 }
 
 /// What a sync round did besides copying (R→C after the result, OPT_MIRROR only).
@@ -559,7 +594,9 @@ pub fn get_manifest(r: &mut impl Read, map_ids: bool) -> Result<Vec<Entry>> {
     if n > 50_000_000 {
         bail!("manifest too large ({n} entries)");
     }
-    let mut v = Vec::with_capacity(n as usize);
+    // Reserved for at most 64k entries; the vector grows with what actually arrives. Reserving the count the client
+    // claims let nine bytes take 5 GB, and on Windows a failed allocation ends the whole receiver.
+    let mut v = Vec::with_capacity((n as usize).min(1 << 16));
     for _ in 0..n {
         let mut e = Entry {
             kind: r.get_u8()?,
@@ -841,5 +878,14 @@ mod tests {
         assert_eq!(get_manifest(&mut r, false).unwrap(), entries);
         assert_eq!(get_plan(&mut r, 4).unwrap(), plan);
         assert_eq!(chunk_count(entries[1].size), 11);
+    }
+
+    #[test]
+    fn a_manifest_that_claims_many_entries_but_sends_none_fails() {
+        // Before 0.28.2 these eight bytes reserved about 5 GB before the first entry was read (on
+        // a machine without that much to commit, Windows ended the whole receiver). Now at most 64k entries are
+        // reserved; the error comes from the missing entries.
+        let mut r = std::io::Cursor::new(50_000_000u64.to_le_bytes().to_vec());
+        assert!(get_manifest(&mut r, false).is_err());
     }
 }

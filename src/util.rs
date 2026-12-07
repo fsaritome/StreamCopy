@@ -42,15 +42,36 @@ pub fn sanitize_rel(p: &str, allow_empty: bool) -> Result<PathBuf> {
         if comp.is_empty() || comp == "." || comp == ".." {
             bail!("invalid path component in {p:?}");
         }
-        if comp
-            .chars()
-            .any(|c| (c as u32) < 32 || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        {
-            bail!("invalid character in {p:?}");
+        if let Some(why) = bad_name(comp) {
+            bail!("{why}: {p:?}");
         }
         out.push(comp);
     }
     Ok(out)
+}
+
+/// Why a file name cannot be used on this system (None: it can). Control characters nowhere (job records and sync
+/// state are line-based); on Windows also `\ : * ? " < > |` (a separator, a stream, wildcards), device names and names
+/// ending in a dot or a space. Up to 0.28.3 the Windows rule held on every system, so one file named `a:b` or
+/// `what?.txt` (every Maildir has them) failed a whole copy between two Linux machines.
+pub fn bad_name(comp: &str) -> Option<&'static str> {
+    if comp.chars().any(|c| (c as u32) < 32) {
+        return Some("a control character in the name");
+    }
+    if cfg!(windows) {
+        if comp.chars().any(|c| matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+            return Some("a character Windows does not allow in names");
+        }
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return Some("a name ending in a dot or a space (Windows does not keep it)");
+        }
+        let stem = comp.split('.').next().unwrap_or(comp).trim_end().to_ascii_uppercase();
+        let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9');
+        if numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+            return Some("a device name (Windows does not allow it as a file name)");
+        }
+    }
+    None
 }
 
 pub fn fmt_bytes(n: u64) -> String {
@@ -456,12 +477,26 @@ mod tests {
     fn sanitize_rejects_escapes() {
         assert!(sanitize_rel("a/../b", false).is_err());
         assert!(sanitize_rel("/a", false).is_err());
-        assert!(sanitize_rel("C:/x", false).is_err());
-        assert!(sanitize_rel("a\\b", false).is_err());
-        assert!(sanitize_rel("file.txt:stream", false).is_err());
+        assert!(sanitize_rel("a/./b", false).is_err());
+        assert!(sanitize_rel("a\nb", false).is_err());
         assert!(sanitize_rel("", false).is_err());
         assert_eq!(sanitize_rel("", true).unwrap(), PathBuf::new());
         assert_eq!(sanitize_rel("a/b c/d.txt", false).unwrap(), PathBuf::from("a").join("b c").join("d.txt"));
+        #[cfg(windows)]
+        for bad in ["C:/x", "a\\b", "file.txt:stream", "what?.txt", "dot.", "space ", "CON", "nul.txt", "com1.log", "LPT9"] {
+            assert!(sanitize_rel(bad, false).is_err(), "{bad} accepted on Windows");
+        }
+        #[cfg(windows)]
+        assert!(sanitize_rel("COM0/console.txt", false).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn names_windows_forbids_are_fine_elsewhere() {
+        // A Maildir's `1701.M5P1:2,S` or `what?.txt` failed a whole copy between Linux machines.
+        for ok in ["cur/1701.M5P1:2,S", "what?.txt", "a\\b", "dot.", "CON", "x<y>|z*"] {
+            assert!(sanitize_rel(ok, false).is_ok(), "{ok} refused on Unix");
+        }
     }
 
     #[test]

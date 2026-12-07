@@ -17,7 +17,7 @@ use crate::tls::Binding;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -159,6 +159,7 @@ pub fn handle_enrol(mut r: impl Read, mut w: impl Write, shares: &Shares, bind: 
         w.put_err("enrolling for sync needs a sign-in (Windows sign-in, or on Linux `scopy sync enable user@host::`)")?;
         bail!("enrolment without sign-in refused");
     };
+    crate::server::access_checked();
     let n = r.get_u32()?.min(64);
     let asked: Vec<String> = (0..n).map(|_| r.get_str()).collect::<Result<_>>()?;
     match enrol(&user, &asked, shares) {
@@ -321,17 +322,16 @@ pub fn apply_deletes(base: &Path, deletes: &[Delete]) -> (u64, u64) {
                 return Ok(false);
             }
             if d.dir {
-                if count_files(&from) > 0 {
+                if count_visible(&from) > 0 {
                     return Ok(false);
                 }
             } else if md.len() != d.size || (crate::meta::read(&md).mtime - d.mtime).abs() > 1_000_000 {
                 return Ok(false); // changed here: the PC gets this version next round
             }
             let to = bin.join(crate::util::sanitize_rel(&d.path, false)?);
-            if d.dir && to.is_dir() {
-                // Its files went into the recycle bin a moment ago (the folder is there already): an empty folder
-                // has nothing more to keep.
-                fs::remove_dir_all(&from)?;
+            if d.dir {
+                // Its files may be in the bin already; what is left (excluded files) is merged in.
+                move_into(&from, &to)?;
                 return Ok(true);
             }
             if let Some(p) = to.parent() {
@@ -386,12 +386,13 @@ pub fn remove_orphans(base: &Path, entries: &[Entry]) -> usize {
 }
 /// Receiver, before a sync round's plan: does the renames and moves the PC saw (relative to `base`, the user's sync
 /// folder; already checked by `check_mirror_target`). A move that doesn't fit — source gone or changed, target
-/// taken, a link on the way — is skipped: the round then simply sends that file. Returns (done, skipped).
-pub fn apply_moves(root: &Path, base: &Path, moves: &[Move]) -> (u64, u64) {
-    let (mut done, mut skipped) = (0, 0);
+/// taken, a link on the way — is skipped: the round then simply sends that file. Returns the moves done (`from`, `to`)
+/// and the number skipped.
+pub fn apply_moves(root: &Path, base: &Path, moves: &[Move]) -> (Vec<(String, String)>, u64) {
+    let (mut done, mut skipped) = (Vec::new(), 0);
     for m in moves {
         match move_one(root, base, m) {
-            Ok(()) => done += 1,
+            Ok(()) => done.push((m.from.clone(), m.to.clone())),
             Err(e) => {
                 skipped += 1;
                 if skipped <= 20 {
@@ -425,7 +426,8 @@ fn move_one(root: &Path, base: &Path, m: &Move) -> Result<()> {
         bail!("the target exists");
     }
     fs::create_dir_all(parent)?;
-    fs::rename(&from, &to)?;
+    // The check above gives the reason; this one closes the moment between it and the rename.
+    crate::meta::rename_new(&from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { anyhow::anyhow!("the target exists") } else { e.into() })?;
     Ok(())
 }
 
@@ -451,19 +453,37 @@ fn state_path(folder: &str) -> PathBuf {
 }
 
 /// Everything below `root` the way a sync round sees it (scopy's own and excluded files left out).
+#[cfg(test)]
 fn scan_state(root: &Path) -> State {
+    scan_into(root, &mut Vec::new())
+}
+
+/// `scan_state`, and what could not be looked at goes into `unreadable` (relative paths; "" = `root` itself): a folder
+/// that can't be listed, an entry whose metadata can't be read. Nothing below them is in the state, which says nothing
+/// about whether it exists, so a round must not take it for deleted.
+fn scan_into(root: &Path, unreadable: &mut Vec<String>) -> State {
     let mut out = State::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
         #[cfg(windows)]
         let ids = crate::meta::dir_entry_ids(&dir);
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for ent in rd.flatten() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            unreadable.push(rel);
+            continue;
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                unreadable.push(rel.clone());
+                break;
+            };
             let name = ent.file_name();
             let n = name.to_string_lossy().into_owned();
             // On Windows a directory entry's metadata comes with the listing (no call per file, ~5x faster on 20,000
             // files); like symlink_metadata it does not follow links.
-            let Ok(md) = ent.metadata() else { continue };
+            let Ok(md) = ent.metadata() else {
+                unreadable.push(if rel.is_empty() { n } else { format!("{rel}/{n}") });
+                continue;
+            };
             let lower = n.to_lowercase();
             if md.file_type().is_symlink() || lower.contains(".scopy-") || (md.is_file() && SYNC_EXCLUDES.iter().any(|x| crate::util::wildcard(x, &lower))) {
                 continue;
@@ -493,6 +513,11 @@ fn self_or_ancestors(p: &str) -> impl Iterator<Item = &str> {
 }
 
 fn restat(root: &Path, state: &mut State, rels: Vec<String>) {
+    restat_into(root, state, rels, &mut Vec::new())
+}
+
+/// `restat`, and what could not be looked at goes into `unreadable` (as with `scan_into`).
+fn restat_into(root: &Path, state: &mut State, rels: Vec<String>, unreadable: &mut Vec<String>) {
     let mut rels = rels;
     rels.sort_by_key(|p| (p.matches('/').count(), p.clone()));
     rels.dedup();
@@ -511,7 +536,14 @@ fn restat(root: &Path, state: &mut State, rels: Vec<String>) {
         }
         let Ok(sub) = crate::util::sanitize_rel(&rel, false) else { continue };
         let full = root.join(sub);
-        let crate::source::Seen::Here(md) = look.at(&rel) else { continue };
+        let md = match look.at(&rel) {
+            crate::source::Seen::Here(md) => md,
+            crate::source::Seen::Missing => continue,
+            crate::source::Seen::Unreadable => {
+                unreadable.push(rel);
+                continue;
+            }
+        };
         let name = rel.rsplit('/').next().unwrap_or(&rel).to_lowercase();
         if md.file_type().is_symlink() || rel.to_lowercase().contains(".scopy-") || (md.is_file() && SYNC_EXCLUDES.iter().any(|x| crate::util::wildcard(x, &name))) {
             continue;
@@ -525,9 +557,11 @@ fn restat(root: &Path, state: &mut State, rels: Vec<String>) {
         let id = crate::meta::file_id(&md);
         if md.is_dir() {
             state.insert(rel.clone(), Known { id, dir: true, size: 0, mtime: 0, rid: 0 });
-            for (p, k) in scan_state(&full) {
+            let mut below = Vec::new();
+            for (p, k) in scan_into(&full, &mut below) {
                 state.insert(format!("{rel}/{p}"), k);
             }
+            unreadable.extend(below.into_iter().map(|p| if p.is_empty() { rel.clone() } else { format!("{rel}/{p}") }));
             relisted.insert(rel);
         } else {
             state.insert(rel, Known { id, dir: false, size: md.len(), mtime: crate::meta::read(&md).mtime, rid: 0 });
@@ -535,10 +569,60 @@ fn restat(root: &Path, state: &mut State, rels: Vec<String>) {
     }
 }
 
+/// State files and listing caches (0.28.5+) start with this line and end with `#end <lines> <sum>`, the sum being
+/// the first 16 hex digits of the BLAKE3 hash of the lines between. A file cut short, filled with zeros by a crash or
+/// changed by hand fails the check and is not used.
+const CHECKED_HEAD: &str = "#scopy checked\n";
+
+fn body_sum(body: &str) -> String {
+    blake3::hash(body.as_bytes()).to_hex()[..16].to_string()
+}
+
+enum Checked<'a> {
+    /// Header and trailer match: the lines between, and their sum.
+    Good(&'a str, String),
+    /// No header: a file written before 0.28.5.
+    Old,
+    /// A header without a matching trailer: cut short or changed.
+    Bad,
+}
+
+fn checked(text: &str) -> Checked<'_> {
+    let Some(rest) = text.strip_prefix(CHECKED_HEAD) else { return Checked::Old };
+    let Some(at) = rest.strip_suffix('\n').and_then(|t| t.rfind('\n').map(|i| i + 1).or(Some(0))) else { return Checked::Bad };
+    let body = &rest[..at];
+    let sum = body_sum(body);
+    if rest[at..] == format!("#end {} {sum}\n", body.lines().count()) { Checked::Good(body, sum) } else { Checked::Bad }
+}
+
+/// Writes `body` between header and trailer to a file beside `path`, flushes it to disk and puts it in place: a crash
+/// leaves the old file or the new one, and a damaged one fails its check. The body's sum, once it is in place.
+fn write_checked(path: &Path, body: &str) -> Option<String> {
+    let sum = body_sum(body);
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(CHECKED_HEAD.as_bytes())?;
+        f.write_all(body.as_bytes())?;
+        f.write_all(format!("#end {} {sum}\n", body.lines().count()).as_bytes())?;
+        f.sync_all()
+    });
+    (written.is_ok() && fs::rename(&tmp, path).is_ok()).then_some(sum)
+}
+
 fn load_state(folder: &str) -> Option<State> {
-    let text = fs::read_to_string(state_path(folder)).ok()?;
+    let path = state_path(folder);
+    let text = fs::read_to_string(&path).ok()?;
+    // A file from before 0.28.5 (no header) is read as before; it was flushed before it was put in place.
+    let body = match checked(&text) {
+        Checked::Good(body, _) => body,
+        Checked::Old => text.as_str(),
+        Checked::Bad => {
+            eprintln!("[{}] the sync state {} is damaged (its check fails): this round takes the folder as never synced (nothing is deleted; files that differ get conflict copies)", crate::util::utc_stamp(), path.display());
+            return None;
+        }
+    };
     let mut s = State::new();
-    for l in text.lines() {
+    for l in body.lines() {
         let mut p = l.splitn(5, '\t');
         let (Some(id), Some(dir), Some(size), Some(mtime), Some(path)) = (p.next(), p.next(), p.next(), p.next(), p.next()) else { continue };
         // `id` or `id:rid` (0.20+: with the receiver's file id).
@@ -549,17 +633,69 @@ fn load_state(folder: &str) -> Option<State> {
     Some(s)
 }
 
-fn save_state(folder: &str, s: &State) {
+fn save_state(folder: &str, s: &State) -> bool {
     let path = state_path(folder);
     let _ = fs::create_dir_all(path.parent().unwrap());
     let mut text = String::new();
     for (p, k) in s {
         text.push_str(&format!("{}:{}\t{}\t{}\t{}\t{p}\n", k.id, k.rid, if k.dir { "d" } else { "f" }, k.size, k.mtime));
     }
-    let tmp = path.with_extension("tsv.tmp");
-    if fs::write(&tmp, text).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    write_checked(&path, &text).is_some()
+}
+
+/// A round that would delete at least 90 % of a folder's files on one side at once (from 20 files on) asks first:
+/// that is what a folder that looks empty by mistake would cause (a volume offline, a folder moved, a drive
+/// missing). Deletes are still synced without a question below that.
+const WIPE_MIN_FILES: u64 = 20;
+
+fn is_wipe(known: u64, deletes: u64) -> bool {
+    known >= WIPE_MIN_FILES && deletes * 10 >= known * 9
+}
+
+/// The paths a round is about to remove on this PC, as the state file names them (`state\<folder>.deleting`):
+/// written before the first one goes and removed once the round has saved its state. A round that fails in between
+/// leaves it, and the next round undoes those removals instead of taking them for the user's deletes.
+fn deleting_path(folder: &str) -> PathBuf {
+    crate::status::dir().join("state").join(format!("{folder}.deleting"))
+}
+
+fn load_deleting(folder: &str) -> std::collections::HashSet<String> {
+    fs::read_to_string(deleting_path(folder)).map(|t| t.lines().filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+fn save_deleting(folder: &str, keys: &[String]) -> Result<()> {
+    let path = deleting_path(folder);
+    fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension("deleting.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(keys.join("\n").as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &path).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// This round's paths that an unfinished earlier round removed here: `origin` maps a path (after this round's moves)
+/// to its key in the state file, `deleting` holds the keys that round removed.
+fn removed_by_unfinished_round(origin: &std::collections::HashMap<String, String>, deleting: &std::collections::HashSet<String>) -> std::collections::HashSet<String> {
+    origin.iter().filter(|(_, o)| deleting.contains(*o)).map(|(p, _)| p.clone()).collect()
+}
+
+/// `scopy sync decide`: the user's answer to deletes a round holds back, the same as the tray app's (a marker file
+/// that the folder's next round reads).
+pub fn decide_held(folder: &str, delete_here: bool, send_again: bool, delete_there: bool, restore_here: bool) -> Result<()> {
+    let text = fs::read_to_string(client_config_path()).context("not enrolled")?;
+    let cfg: ClientConfig = toml::from_str(&text)?;
+    let f = cfg.folder.iter().find(|f| f.name.eq_ignore_ascii_case(folder)).with_context(|| format!("{folder} is not enrolled"))?;
+    let (path, what) = match (delete_here, send_again, delete_there, restore_here) {
+        (true, false, false, false) => (crate::status::delete_here_path(&f.name), "the files deleted on the server are deleted here too"),
+        (false, true, false, false) => (crate::status::send_again_path(&f.name), "this PC's copies go to the server again"),
+        (false, false, true, false) => (crate::status::confirm_path(&f.name), "the files deleted here are deleted on the server too"),
+        (false, false, false, true) => (crate::status::restore_path(&f.name), "the files deleted here come back from the server"),
+        _ => bail!("give exactly one of --delete-here, --send-again, --delete-there, --restore-here"),
+    };
+    fs::write(&path, b"from scopy sync decide\n")?;
+    println!("{}: {what} with the folder's next round", f.name);
+    Ok(())
 }
 
 /// The renames and moves between two states: same id, new path (a file also unchanged in size and time; one that
@@ -600,10 +736,86 @@ fn detect_moves(prev: &State, cur: &State) -> Vec<Move> {
     out
 }
 
-fn count_files(dir: &Path) -> usize {
+/// On Windows: server paths (a Linux receiver) that differ only in case, folded. Here they are one file: the round took
+/// the second spelling for "gone here" and deleted it on the server. Such paths, and everything
+/// below them, are left out of the round on both sides until one is renamed. Elsewhere: none.
+fn case_clashes(remote: &State) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    let mut clash = std::collections::BTreeSet::new();
+    for p in remote.keys() {
+        let k = p.to_lowercase();
+        match seen.get(&k) {
+            Some(q) if *q != p.as_str() => {
+                clash.insert(k);
+            }
+            _ => {
+                seen.insert(k, p);
+            }
+        }
+    }
+    clash.into_iter().collect()
+}
+
+/// Whether `p` is one of the folded paths `clash` or below one.
+fn below_any(p: &str, clash: &[String]) -> bool {
+    let k = p.to_lowercase();
+    clash.iter().any(|c| k == *c || k.strip_prefix(c.as_str()).is_some_and(|r| r.starts_with('/')))
+}
+
+/// Files below `dir` that a sync round sees (not `SYNC_EXCLUDES`): a folder whose deletion the other side decided is
+/// kept only for one of those. Counting `Thumbs.db` or `desktop.ini` too kept such a folder, and the next round
+/// brought it back to the other side, every time.
+fn count_visible(dir: &Path) -> usize {
     fs::read_dir(dir)
-        .map(|d| d.flatten().map(|e| if e.file_type().is_ok_and(|t| t.is_dir()) { count_files(&e.path()) } else { 1 }).sum())
+        .map(|d| {
+            d.flatten()
+                .map(|e| {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        count_visible(&e.path())
+                    } else {
+                        let name = e.file_name().to_string_lossy().to_lowercase();
+                        usize::from(!SYNC_EXCLUDES.iter().any(|x| crate::util::wildcard(x, &name)))
+                    }
+                })
+                .sum()
+        })
         .unwrap_or(0)
+}
+
+/// Moves `from` into the recycle bin at `to`. A folder that is there already (its files went in a moment ago) gets
+/// what is left merged into it: the excluded files a folder still holds go into the bin with it, not lost. Something
+/// that cannot be moved stays, and keeps its folder.
+fn move_into(from: &Path, to: &Path) -> io::Result<()> {
+    let md = fs::symlink_metadata(from)?;
+    match fs::symlink_metadata(to) {
+        Err(_) => {
+            if let Some(p) = to.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if fs::rename(from, to).is_ok() {
+                return Ok(());
+            }
+            // Another volume.
+            if md.is_file() {
+                fs::copy(from, to)?;
+                return fs::remove_file(from);
+            }
+            if !md.is_dir() {
+                return Err(io::Error::other(format!("{} cannot be moved to another volume", from.display())));
+            }
+            fs::create_dir_all(to)?;
+        }
+        Ok(t) if md.is_dir() && t.is_dir() => {}
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is in the recycle bin already", to.display()))),
+    }
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        move_into(&e.path(), &to.join(e.file_name()))?;
+    }
+    fs::remove_dir(from)
 }
 
 /// Files a sync round leaves out: Office lock files, temporary files and downloads still in progress.
@@ -691,8 +903,14 @@ pub fn run(once: bool, background: bool) -> Result<()> {
     let mut watcher = notify::recommended_watcher(move |ev| {
         let _ = fs_tx.send(Msg::Fs(ev));
     })?;
+    // A folder whose watch fails (a subfolder that can't be read stops a recursive watch on Linux) is still synced, by
+    // the timed rounds: one unreadable subfolder must not stop the agent for every folder.
+    let mut unwatched = false;
     for f in &folders {
-        watcher.watch(&f.local, RecursiveMode::Recursive).with_context(|| format!("cannot watch {}", f.local.display()))?;
+        if let Err(e) = watcher.watch(&f.local, RecursiveMode::Recursive) {
+            eprintln!("[{}] {}: changes here are not seen at once ({e}); synced by the timed rounds", crate::util::utc_stamp(), f.local.display());
+            unwatched = true;
+        }
     }
     let feed_tx = tx.clone();
     on_wake(move || tx.send(Msg::Wake).is_ok());
@@ -721,7 +939,7 @@ pub fn run(once: bool, background: bool) -> Result<()> {
     // reports one; while the feed is connected the timed listing is only a safety net.
     let check = || {
         let c = Duration::from_secs(status::Settings::load().check_secs.clamp(15, 3600));
-        if live.load(Ordering::Relaxed) { c.max(FEED_CHECK) } else { c }
+        if live.load(Ordering::Relaxed) && !unwatched { c.max(FEED_CHECK) } else { c }
     };
     let mut dirty: Vec<bool> = vec![true; folders.len()];
     // Each folder as its last round left it (for telling the round's own writes from new changes).
@@ -775,11 +993,34 @@ pub fn run(once: bool, background: bool) -> Result<()> {
                     fs_.busy = r.busy.into_iter().take(20).collect();
                     fs_.open_here = r.open_here.into_iter().take(20).collect();
                     fs_.open_elsewhere = r.open_elsewhere.into_iter().take(20).collect();
-                    fs_.note = if r.held > 0 {
-                        format!("{} files deleted on this PC are kept on the server until you confirm (Options: ask before deleting more than {})", r.held, settings.confirm_deletes_over)
-                    } else {
-                        String::new()
-                    };
+                    fs_.held_here = r.held_here;
+                    let mut notes = Vec::new();
+                    if r.held > 0 {
+                        notes.push(format!("{} files deleted on this PC are kept on the server until you decide (more than the Options limit, or nearly the whole folder at once)", r.held));
+                    }
+                    if r.held_here > 0 {
+                        notes.push(format!("{} files deleted on the server are kept on this PC until you decide (nearly the whole folder at once)", r.held_here));
+                    }
+                    if !r.frozen.is_empty() {
+                        notes.push(format!("{} places could not be read on this PC and are not synced: {}", r.frozen.len(), r.frozen.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+                    }
+                    if !r.failed.is_empty() {
+                        notes.push(format!("{} files could not be synced, tried again next round: {}", r.failed.len(), r.failed.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+                    }
+                    if r.undone > 0 {
+                        notes.push(format!("{} files an unfinished round had removed here were fetched back", r.undone));
+                    }
+                    if r.refetched_here > 0 {
+                        notes.push(format!("{} files an interrupted download may have left without their data were fetched again", r.refetched_here));
+                    }
+                    if !r.kept_here.is_empty() {
+                        notes.push(format!(
+                            "{} files an interrupted download may have left without their data are gone from the server: kept here, not sent: {}",
+                            r.kept_here.len(),
+                            r.kept_here.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                    fs_.note = notes.join("; ");
                 }
                 Err(e) => {
                     eprintln!("[{}] sync {}: {e:#}", crate::util::utc_stamp(), f.name);
@@ -803,7 +1044,7 @@ pub fn run(once: bool, background: bool) -> Result<()> {
         if failures > 0 && !paused {
             eprintln!("next try in {} s", wait.as_secs());
         }
-        let held = st.folder.iter().any(|f| f.held > 0);
+        let held = st.folder.iter().any(|f| f.held > 0 || f.held_here > 0);
         st.state = if paused { "paused" } else if failures > 0 { "retrying" } else if held { "held" } else { "ok" }.into();
         st.next_round = status::now() + wait.as_secs();
         st.feed = live.load(Ordering::Relaxed);
@@ -996,16 +1237,44 @@ fn decide(p: Option<Ver>, l: Option<Ver>, r: Option<Ver>) -> Act {
 
 /// A file the receiver doesn't trust (an interrupted job may have left it with the right size and time but without
 /// its data, e.g. zero-filled after a hard reset): never synced or fetched as it is. Where this PC has the file, it
-/// is sent again (the receiver re-sends it even though it looks up to date); a delete stays a delete; where only
-/// the server has it, it waits (fetching it could bring zeros here) until the PC that wrote it sends it again.
-fn untrusted(act: Act, here: bool, held: &mut u64) -> Act {
+/// is sent again (the receiver re-sends it even though it looks up to date). Where this PC's user deleted it (the
+/// last round synced it, and no unfinished round of this agent removed it), it is deleted there too; otherwise,
+/// where only the server has it, it waits (fetching it could bring zeros here) until the PC that wrote it sends it
+/// again (a suspect file deleted here used to wait for ever).
+fn untrusted(act: Act, here: bool, deleted_here: bool, held: &mut u64) -> Act {
     match act {
         _ if here => Act::Push,
-        Act::Pull => {
+        Act::Pull | Act::DeleteRemote if deleted_here => Act::DeleteRemote,
+        Act::Pull | Act::DeleteRemote => {
             *held += 1;
             Act::Gone // nothing done, nothing remembered: the next round decides again
         }
         _ => act,
+    }
+}
+
+/// The files of a job record gone from both sides: nothing left to protect, their record lines can go. Not below a
+/// place that could not be read here (`frozen`): missing from the scan is not gone.
+fn gone_on_both_sides<'a>(
+    suspect: impl Iterator<Item = &'a String>,
+    local: &std::collections::HashMap<String, Known>,
+    remote: &std::collections::HashMap<String, Known>,
+    frozen: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    suspect.filter(|p| !frozen(p) && !local.contains_key(*p) && !remote.contains_key(*p)).cloned().collect()
+}
+
+/// A file here that an interrupted download to this PC may have left with the right size and time but without its
+/// data (this PC crashed or lost power during a pull; the job record of that pull is still there).
+/// It is never taken as synced: still on the server = fetched again. Gone there, a version that differs from
+/// the last synced one is not sent either (it may be that half-written file): `None` = kept here as it is, with its
+/// last synced state, until the user looks at it. A change that is clearly the user's (the server still has the
+/// last synced version) goes its normal way.
+fn untrusted_here(act: Act, there: bool) -> Option<Act> {
+    match act {
+        Act::Synced => Some(Act::Pull),
+        Act::Push if !there => None,
+        _ => Some(act),
     }
 }
 
@@ -1019,6 +1288,18 @@ struct Round {
     deleted_here: u64,
     conflicts: u64,
     held: u64,
+    /// Files deleted on the server that this PC keeps until the user decides (nearly the whole folder at once).
+    held_here: u64,
+    /// Places here that could not be read: nothing below them was synced.
+    frozen: Vec<String>,
+    /// Files an unfinished earlier round had removed here, fetched back.
+    undone: u64,
+    /// Files an interrupted download may have left here without their data, fetched again.
+    refetched_here: u64,
+    /// Such files that are no longer on the server and differ from their last synced version: kept here, not sent.
+    kept_here: Vec<String>,
+    /// Files this round could not sync ("path: why"): they keep their last synced state and are tried again next round.
+    failed: Vec<String>,
     /// Files waiting because a program has them open here.
     busy: Vec<String>,
     /// Documents open here, locked on the receiver for everyone else.
@@ -1189,39 +1470,56 @@ fn remote_cursor_path(folder: &str) -> PathBuf {
     crate::status::dir().join("state").join(format!("{folder}.remote.cursor"))
 }
 
-fn load_remote_cache(folder: &str) -> Option<((u64, u64), u64, State)> {
-    let head: Vec<u64> = fs::read_to_string(remote_cursor_path(folder)).ok()?.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-    let [epoch, seq, full] = head[..] else { return None };
+/// The cache only if its listing passes its check and is the one the cursor was saved with (`<epoch> <seq> <full>
+/// <sum>`: a crash between the two files must not pair a newer cursor with an older listing, whose delta would then
+/// miss changes). Anything else, files from before 0.28.5 too: no cache, the round lists in full.
+fn load_remote_cache(folder: &str) -> Option<((u64, u64), u64, State, String)> {
+    let head = fs::read_to_string(remote_cursor_path(folder)).ok()?;
+    let head: Vec<&str> = head.split_whitespace().collect();
+    let [epoch, seq, full, want] = head[..] else { return None };
+    let (Ok(epoch), Ok(seq), Ok(full)) = (epoch.parse(), seq.parse(), full.parse()) else { return None };
     let text = fs::read_to_string(remote_cache_path(folder)).ok()?;
+    let Checked::Good(body, sum) = checked(&text) else { return None };
+    if sum != want {
+        return None;
+    }
     let mut s = State::new();
-    for l in text.lines().filter(|l| !l.starts_with('#')) {
+    for l in body.lines() {
         let mut p = l.splitn(5, '\t');
         let (Some(rid), Some(dir), Some(size), Some(mtime), Some(path)) = (p.next(), p.next(), p.next(), p.next(), p.next()) else { return None };
         let (Ok(rid), Ok(size), Ok(mtime)) = (rid.parse(), size.parse(), mtime.parse()) else { return None };
         s.insert(path.to_string(), Known { id: rid, dir: dir == "d", size, mtime, rid });
     }
-    Some(((epoch, seq), full, s))
+    Some(((epoch, seq), full, s, sum))
 }
 
-/// Saves the cursor, and the listing too when `changed`.
-fn save_remote_cache(folder: &str, cursor: (u64, u64), full: u64, s: &State, changed: bool) {
+/// Saves the cursor, and the listing too when it changed (`saved`: the sum of the listing on disk when it did not).
+/// The listing is flushed to disk before it is put in place; the cursor, rewritten every round, is not: a cursor lost
+/// or damaged by a crash only costs a full listing, and one that does not name its listing is not used.
+fn save_remote_cache(folder: &str, cursor: (u64, u64), full: u64, s: &State, saved: Option<String>) {
     let path = remote_cache_path(folder);
     let _ = fs::create_dir_all(path.parent().unwrap());
-    let write = |path: &Path, text: String| {
-        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-        fs::write(&tmp, text).is_ok() && fs::rename(&tmp, path).is_ok()
+    let sum = match saved {
+        Some(sum) => sum,
+        None => {
+            let mut text = String::new();
+            for (p, k) in s {
+                text.push_str(&format!("{}\t{}\t{}\t{}\t{p}\n", k.rid, if k.dir { "d" } else { "f" }, k.size, k.mtime));
+            }
+            match write_checked(&path, &text) {
+                Some(sum) => sum,
+                None => {
+                    let _ = fs::remove_file(remote_cursor_path(folder)); // no cursor for a listing that wasn't saved
+                    return;
+                }
+            }
+        }
     };
-    if changed {
-        let mut text = String::new();
-        for (p, k) in s {
-            text.push_str(&format!("{}\t{}\t{}\t{}\t{p}\n", k.rid, if k.dir { "d" } else { "f" }, k.size, k.mtime));
-        }
-        if !write(&path, text) {
-            let _ = fs::remove_file(remote_cursor_path(folder)); // no cursor for a listing that wasn't saved
-            return;
-        }
+    let cursor_path = remote_cursor_path(folder);
+    let tmp = PathBuf::from(format!("{}.tmp", cursor_path.display()));
+    if fs::write(&tmp, format!("{} {} {full} {sum}\n", cursor.0, cursor.1)).is_ok() {
+        let _ = fs::rename(&tmp, &cursor_path);
     }
-    write(&remote_cursor_path(folder), format!("{} {} {full}\n", cursor.0, cursor.1));
 }
 
 /// A delta applied to a cached listing: removed paths go with everything below them, then the entries go in.
@@ -1240,26 +1538,26 @@ pub(crate) fn apply_delta(cache: &mut State, removed: &[String], entries: &[Entr
 /// trust (an interrupted job may have left them without their data).
 fn server_listing(f: &ClientFolder, port: u16, pc: &str) -> Result<(State, (u64, u64), std::collections::HashSet<String>)> {
     let now = crate::status::now();
-    let cache = load_remote_cache(&f.name).filter(|(_, full, _)| now.saturating_sub(*full) < FULL_LISTING);
-    let cursor = cache.as_ref().map_or((0, 0), |(c, _, _)| *c);
+    let cache = load_remote_cache(&f.name).filter(|(_, full, _, _)| now.saturating_sub(*full) < FULL_LISTING);
+    let cursor = cache.as_ref().map_or((0, 0), |(c, _, _, _)| *c);
     let t = std::time::Instant::now();
     let l = crate::client::list(&f.remote, port, pc, cursor)?;
-    let (state, full, changed) = match (l.removed, cache) {
-        (Some(removed), Some((_, full, mut s))) => {
+    let (state, full, saved) = match (l.removed, cache) {
+        (Some(removed), Some((_, full, mut s, sum))) => {
             apply_delta(&mut s, &removed, &l.entries, &l.ids);
             eprintln!("[{}] sync {}: server listing: delta of {} changes in {:.2} s", crate::util::utc_stamp(), f.name, removed.len(), t.elapsed().as_secs_f64());
             let changed = !removed.is_empty() || !l.entries.is_empty();
-            (s, full, changed)
+            (s, full, (!changed).then_some(sum))
         }
         (Some(_), None) => bail!("the receiver sent a delta for a listing this PC doesn't have"),
         (None, _) => {
             let mut s = State::new();
             apply_delta(&mut s, &[], &l.entries, &l.ids);
             eprintln!("[{}] sync {}: server listing: full, {} entries in {:.2} s", crate::util::utc_stamp(), f.name, s.len(), t.elapsed().as_secs_f64());
-            (s, now, true)
+            (s, now, None)
         }
     };
-    save_remote_cache(&f.name, l.cursor, full, &state, changed);
+    save_remote_cache(&f.name, l.cursor, full, &state, saved);
     Ok((state, l.cursor, l.suspect.into_iter().collect()))
 }
 
@@ -1300,7 +1598,7 @@ fn server_moves_here(f: &ClientFolder, prev: &mut State, local: &mut State, remo
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::rename(&from, &to)?;
+            crate::meta::rename_new(&from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { anyhow::anyhow!("something is at the new path here") } else { e.into() })?;
             Ok(())
         })();
         match ok {
@@ -1315,34 +1613,38 @@ fn server_moves_here(f: &ClientFolder, prev: &mut State, local: &mut State, remo
     done
 }
 
-/// `name.ext` -> `name (conflict PC 20261104-071500).ext`, next to it.
-fn conflict_name(rel: &str) -> String {
+/// `name.ext` -> `name (conflict PC 20261104-071500).ext`, next to it; `n` > 1 adds a number after the time.
+fn conflict_name(rel: &str, n: u32) -> String {
     let (dir, file) = rel.rsplit_once('/').map_or(("", rel), |(d, f)| (d, f));
     let (stem, ext) = match file.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
         _ => (file, String::new()),
     };
     let pc = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this PC".into());
-    let name = format!("{stem} (conflict {pc} {}){ext}", crate::util::utc_stamp());
+    let num = if n > 1 { format!(" {n}") } else { String::new() };
+    let name = format!("{stem} (conflict {pc} {}{num}){ext}", crate::util::utc_stamp());
     if dir.is_empty() { name } else { format!("{dir}/{name}") }
+}
+
+/// Renames `rel` to its conflict name, never over another file (two conflicts of one file in the same second, or a
+/// file of that name made by the user): " 2", " 3" … are added until a name is free.
+fn set_aside(root: &Path, rel: &str) -> Option<String> {
+    for n in 1..100 {
+        let copy = conflict_name(rel, n);
+        match crate::meta::rename_new(&root.join(rel), &root.join(&copy)) {
+            Ok(()) => return Some(copy),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Moves a file or (empty) folder of this PC into `%LOCALAPPDATA%\scopy\recycle\<folder>\<time>\…`.
 fn recycle_here(folder: &str, stamp: &str, root: &Path, rel: &str) -> Result<()> {
-    let from = root.join(rel);
     let to = crate::status::dir().join("recycle").join(folder).join(stamp).join(rel);
-    fs::create_dir_all(to.parent().unwrap())?;
-    if fs::rename(&from, &to).is_err() {
-        // Another volume: copy, then remove.
-        if fs::metadata(&from)?.is_dir() {
-            fs::create_dir_all(&to)?;
-            fs::remove_dir_all(&from)?;
-        } else {
-            fs::copy(&from, &to)?;
-            fs::remove_file(&from)?;
-        }
-    }
-    Ok(())
+    // A folder: its files went in a moment ago, what is left (excluded files) is merged in, not removed for good.
+    Ok(move_into(&root.join(rel), &to)?)
 }
 
 /// One two-way round of one folder: the PC's state now, the server's listing and the state after the last round
@@ -1377,18 +1679,32 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
     let elsewhere: HashMap<String, LockInfo> = others.into_iter().map(|l| (l.path.clone(), l)).collect();
     mark_read_only(&f.name, &f.local, &elsewhere);
     lap("locks", &mut times);
-    let mut local = scan_state(&f.local);
+    let mut unreadable = Vec::new();
+    let mut local = scan_into(&f.local, &mut unreadable);
+    if unreadable.iter().any(String::is_empty) {
+        bail!("cannot read the folder {} on this PC (a drive missing, or the folder moved?); nothing synced", f.local.display());
+    }
     // The scan takes sizes and times from the folder index, which lags for a file a program holds open for
     // writing; the paths the folder watch named since the last round are looked at on their own.
     let hint: Vec<String> = hint.into_iter().filter(|p| !local.get(p).is_some_and(|k| k.dir)).collect();
     if !hint.is_empty() {
-        restat(&f.local, &mut local, hint);
+        restat_into(&f.local, &mut local, hint, &mut unreadable);
     }
     lap("scan here", &mut times);
     let prev = load_state(&f.name);
     let saved = prev.clone(); // the state file as it is: rewritten at the end only if the round changed it
     let moves = prev.as_ref().map(|p| detect_moves(p, &local)).unwrap_or_default();
     let mut prev = prev.unwrap_or_default();
+    // Below a place that could not be read here nothing is decided: its files keep their last synced state.
+    unreadable.sort();
+    unreadable.dedup();
+    let frozen: HashSet<String> = unreadable.iter().cloned().collect();
+    let is_frozen = |p: &str| self_or_ancestors(p).any(|a| frozen.contains(a));
+    // What an unfinished earlier round removed here (it failed after its deletes): the round's removals, not the
+    // user's, so they are undone instead of going to the server as deletes. The state file has not changed since
+    // (it is saved only at a round's end), so its keys still name them; `origin` follows this round's moves.
+    let deleting = load_deleting(&f.name);
+    let mut origin: HashMap<String, String> = prev.keys().map(|k| (k.clone(), k.clone())).collect();
     let (listed, mut cursor, suspect) = server_listing(f, opts.port, &opts.pc).context("cannot list the server's folder")?;
     lap("listing", &mut times);
     let mut remote: State = listed
@@ -1398,9 +1714,22 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
             !(!k.dir && SYNC_EXCLUDES.iter().any(|x| crate::util::wildcard(x, &n)))
         })
         .collect();
+    let clash = case_clashes(&remote);
+    if !clash.is_empty() {
+        eprintln!(
+            "[{}] sync {}: left out, names on the server that differ only in case (Windows keeps one file for them; rename one on the server): {}",
+            crate::util::utc_stamp(),
+            f.name,
+            clash.join(", ")
+        );
+        for m in [&mut remote, &mut local, &mut prev] {
+            m.retain(|p, _| !below_any(p, &clash));
+        }
+    }
     // Renamed or moved on the server (same receiver file id at a new path): done here too, instead of deleting the
     // PC's copy and fetching the file again.
     let server_moves = server_moves_here(f, &mut prev, &mut local, &remote, &moves);
+    apply_moves_to(&mut origin, &server_moves);
     if !server_moves.is_empty() {
         eprintln!("[{}] sync {}: {} renamed or moved on the server, done here too", crate::util::utc_stamp(), f.name, server_moves.len());
         ro_follow(&f.name, &server_moves);
@@ -1408,6 +1737,34 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
     // The moves happen first on the receiver: decide on the state after them.
     apply_moves_to(&mut prev, &moves);
     apply_moves_to(&mut remote, &moves);
+    apply_moves_to(&mut origin, &moves);
+    let mine = removed_by_unfinished_round(&origin, &deleting);
+    // The files the receiver doesn't trust, at the paths they get by this round's moves (the receiver does the moves
+    // first, and its records follow them): a suspect file in a folder renamed here is still sent again.
+    // On Windows a suspect may be named in another case than the round knows the file by.
+    let known = || prev.keys().chain(local.keys()).chain(remote.keys()).chain(origin.values());
+    let mut suspect: HashMap<String, ()> = crate::record::respell(suspect, known()).into_iter().map(|p| (p, ())).collect();
+    apply_moves_to(&mut suspect, &moves);
+    // This PC's own job records: files an interrupted download to this folder may have left with the right size and
+    // time but without their data (this PC crashed or lost power during a pull). The key is the
+    // folder as `pull_with` names it (records for a folder above or below it count too); the records follow the
+    // moves done here, as the files did.
+    let records = crate::record::Records::new(crate::record::client_dir());
+    let (mut earlier, _) = records.load();
+    let key = fs::canonicalize(&f.local).unwrap_or_else(|_| f.local.clone());
+    let mut suspect_here: HashMap<String, ()> =
+        crate::record::respell(records.suspects(&earlier, &key), known()).into_iter().map(|p| (p, ())).collect();
+    if !suspect_here.is_empty() {
+        apply_moves_to(&mut suspect_here, &server_moves);
+        apply_moves_to(&mut suspect_here, &moves);
+        let pairs: Vec<(String, String)> = server_moves.iter().chain(&moves).map(|m| (m.from.clone(), m.to.clone())).collect();
+        records.follow_moves(&mut earlier, &key, &pairs);
+        let gone = gone_on_both_sides(suspect_here.keys(), &local, &remote, is_frozen);
+        if !gone.is_empty() {
+            records.settle(&mut earlier, &key, &gone);
+            suspect_here.retain(|p, _| !gone.contains(p));
+        }
+    }
     let ver = |k: &Known| Ver { size: k.size, mtime: k.mtime };
     let file = |m: &HashMap<String, Known>, p: &str| m.get(p).filter(|k| !k.dir).map(ver);
     let is_dir = |m: &HashMap<String, Known>, p: &str| m.get(p).is_some_and(|k| k.dir);
@@ -1421,19 +1778,28 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
     let mut expect: HashMap<String, Known> = HashMap::new();
     let (mut new_dir_here, mut new_dir_there) = (false, false);
     let mut suspect_held = 0u64;
+    let mut undone = 0u64;
+    let (mut refetched_here, mut kept_here) = (0u64, Vec::new());
     for p in paths {
+        if is_frozen(p) {
+            if let Some(k) = prev.get(p) {
+                expect.insert(p.clone(), *k);
+            }
+            continue;
+        }
         let (pd, ld, rd) = (is_dir(&prev, p), is_dir(&local, p), is_dir(&remote, p));
         if pd || ld || rd {
             // Folders: created where missing, deleted where the other side deleted them (once empty).
             match (pd, ld, rd) {
                 (_, true, true) => {}
+                (true, false, true) if mine.contains(p) => new_dir_there = true, // removed by an unfinished round: back
                 (true, false, true) => deletes.push(Delete { path: p.clone(), dir: true, size: 0, mtime: 0 }),
                 (true, true, false) => delete_here.push((p.clone(), true)),
                 (false, true, false) => new_dir_here = true,
                 (false, false, true) => new_dir_there = true,
                 _ => {}
             }
-            if (ld && rd) || (!pd && (ld || rd)) {
+            if (ld && rd) || (!pd && (ld || rd)) || (rd && mine.contains(p)) {
                 expect.insert(p.clone(), Known { id: 0, dir: true, size: 0, mtime: 0, rid: 0 });
             }
             // A path that is a folder on some side is handled as a file only where it is one.
@@ -1444,7 +1810,39 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
         let (pv, lv, rv) = (file(&prev, p), file(&local, p), file(&remote, p));
         let keep = |v: Ver| Known { id: 0, dir: false, size: v.size, mtime: v.mtime, rid: 0 };
         let act = decide(pv, lv, rv);
-        let act = if rv.is_some() && suspect.contains(p) { untrusted(act, lv.is_some(), &mut suspect_held) } else { act };
+        // Removed here by an unfinished earlier round of this agent, not by the user.
+        let removed_by_us = lv.is_none() && rv.is_some() && mine.contains(p);
+        let bad_here = lv.is_some() && suspect_here.contains_key(p);
+        let bad_there = rv.is_some() && suspect.contains_key(p);
+        let act = if bad_here && bad_there {
+            // Neither copy can be trusted: it keeps its last synced state until the PC that wrote it sends it again.
+            suspect_held += 1;
+            None
+        } else if bad_here {
+            match untrusted_here(act, rv.is_some()) {
+                Some(a) => {
+                    refetched_here += u64::from(act == Act::Synced);
+                    Some(a)
+                }
+                None => {
+                    kept_here.push(p.clone());
+                    None
+                }
+            }
+        } else if bad_there {
+            Some(untrusted(act, lv.is_some(), pv.is_some() && !removed_by_us, &mut suspect_held))
+        } else if removed_by_us {
+            undone += 1;
+            Some(Act::Pull)
+        } else {
+            Some(act)
+        };
+        let Some(act) = act else {
+            if let Some(k) = prev.get(p) {
+                expect.insert(p.clone(), *k);
+            }
+            continue;
+        };
         match act {
             Act::Synced => {
                 expect.insert(p.clone(), keep(lv.unwrap()));
@@ -1481,12 +1879,39 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
             if suspect_held > 0 { format!(", {suspect_held} not fetched (this PC has no copy)") } else { String::new() }
         );
     }
-    // Ask first before deleting many files on the server? (Options; off by default: deletes are synced.)
+    if !unreadable.is_empty() {
+        eprintln!(
+            "[{}] sync {}: {} places could not be read here; nothing below them was synced: {}",
+            crate::util::utc_stamp(),
+            f.name,
+            unreadable.len(),
+            unreadable.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    if undone > 0 {
+        eprintln!("[{}] sync {}: {undone} files an unfinished earlier round had removed here are fetched back", crate::util::utc_stamp(), f.name);
+    }
+    if refetched_here > 0 {
+        eprintln!("[{}] sync {}: {refetched_here} files an interrupted download to this PC may have left without their data are fetched again", crate::util::utc_stamp(), f.name);
+    }
+    if !kept_here.is_empty() {
+        eprintln!(
+            "[{}] sync {}: {} files an interrupted download to this PC may have left without their data are gone from the server: kept here, not sent (a copy under a new name is synced): {}",
+            crate::util::utc_stamp(),
+            f.name,
+            kept_here.len(),
+            kept_here.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    // Ask first before deleting many files on the server? (Options; off by default: deletes are synced.) And always
+    // before deleting nearly all of them at once (`is_wipe`).
+    let known = prev.values().filter(|k| !k.dir).count() as u64;
     let file_deletes = deletes.iter().filter(|d| !d.dir).count() as u64;
     let confirm = crate::status::confirm_path(&f.name);
     let restore = crate::status::restore_path(&f.name);
     let mut held = 0;
-    if settings.confirm_deletes_over > 0 && file_deletes > settings.confirm_deletes_over && !confirm.exists() {
+    let over_limit = settings.confirm_deletes_over > 0 && file_deletes > settings.confirm_deletes_over;
+    if (over_limit || is_wipe(known, file_deletes)) && !confirm.exists() {
         if restore.exists() {
             // "Restore to this PC": fetch them back instead of deleting them.
             for d in deletes.drain(..).filter(|d| !d.dir) {
@@ -1532,13 +1957,57 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
         wait(&d.path, &mut expect, &mut blocked);
     }
 
-    // This PC first: what the server deleted, and the conflict copies of what changed on both sides.
+    // The same guard on this PC: the server's side losing nearly all its files at once (an admin emptied the folder,
+    // a restore went wrong) is not followed here without asking.
+    let here_deletes = delete_here.iter().filter(|(_, d)| !d).count() as u64;
+    let delete_ok = crate::status::delete_here_path(&f.name);
+    let send_again = crate::status::send_again_path(&f.name);
+    let mut held_here = 0;
+    if is_wipe(known, here_deletes) && !delete_ok.exists() {
+        for (p, dir) in std::mem::take(&mut delete_here) {
+            if send_again.exists() {
+                // "Send them to the server again": this PC's copies go up (folders are named in every push).
+                match file(&local, &p) {
+                    Some(l) if !dir => {
+                        push.insert(p.clone());
+                        expect.insert(p, Known { id: 0, dir: false, size: l.size, mtime: l.mtime, rid: 0 });
+                    }
+                    _ if dir => {
+                        new_dir_here = true;
+                        expect.insert(p, Known { id: 0, dir: true, size: 0, mtime: 0, rid: 0 });
+                    }
+                    _ => {}
+                }
+            } else {
+                held_here += u64::from(!dir);
+                if let Some(k) = prev.get(&p) {
+                    expect.insert(p, *k);
+                }
+            }
+        }
+        if held_here > 0 {
+            eprintln!(
+                "[{}] sync {}: the server's folder lost {here_deletes} of {known} files at once: nothing deleted here until you decide (tray app, or `scopy sync decide {} --delete-here | --send-again`)",
+                crate::util::utc_stamp(),
+                f.name,
+                f.name
+            );
+        }
+    }
+
+    // This PC first: what the server deleted, and the conflict copies of what changed on both sides. Before the first
+    // removal, which paths this round removes (as the state file names them): a round failing after this point must
+    // not leave its own removals looking like the user's deletes.
+    if !delete_here.is_empty() {
+        let keys: Vec<String> = delete_here.iter().filter_map(|(p, _)| origin.get(p).cloned()).chain(deleting.iter().cloned()).collect();
+        save_deleting(&f.name, &keys)?;
+    }
     delete_here.sort_by_key(|(p, dir)| (*dir, std::cmp::Reverse(p.matches('/').count())));
     let mut deleted_here = 0;
     for (p, dir) in &delete_here {
         let full = f.local.join(p);
         if *dir {
-            if fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) && count_files(&full) == 0 && recycle_here(&f.name, &stamp, &f.local, p).is_ok() {
+            if fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) && count_visible(&full) == 0 && recycle_here(&f.name, &stamp, &f.local, p).is_ok() {
                 deleted_here += 1;
             }
             continue;
@@ -1557,8 +2026,8 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
     }
     let mut conflicted = 0;
     for p in &conflicts {
-        let copy = conflict_name(p);
-        if !in_use(&f.local.join(p)) && fs::rename(f.local.join(p), f.local.join(&copy)).is_ok() {
+        let copy = if in_use(&f.local.join(p)) { None } else { set_aside(&f.local, p) };
+        if let Some(copy) = copy {
             eprintln!("conflict: {p} changed on this PC and on the server; this PC's version is kept as {copy}");
             conflicted += 1;
             push.insert(copy.clone());
@@ -1583,13 +2052,24 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
     if !blocked.is_empty() {
         eprintln!("[{}] sync {}: {} files wait because they are open elsewhere: {}", crate::util::utc_stamp(), f.name, blocked.len(), blocked.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
     }
-    let mut out = Round { deleted_here, conflicts: conflicted, held, busy, open_here, open_elsewhere, ..Default::default() };
+    let mut out = Round { deleted_here, conflicts: conflicted, held, held_here, frozen: unreadable.clone(), undone, refetched_here, kept_here, busy, open_here, open_elsewhere, ..Default::default() };
     if !push.is_empty() || !moves.is_empty() || !deletes.is_empty() || new_dir_here {
         let n = push.len();
         let mut o = opts.clone();
+        // What this round saw on the server per file it sends: a file another PC (or someone on the share) saves there
+        // before the push reaches it is left, and the next round makes a conflict copy.
+        if std::env::var_os("SCOPY_TEST_NO_EXPECT").is_none() {
+            let seen: HashMap<String, Option<(u64, i64)>> = push.iter().map(|p| (p.clone(), file(&remote, p).map(|r| (r.size, r.mtime)))).collect();
+            o.expect_there = Some(std::sync::Arc::new(seen));
+        }
+        // Test hook: time to change a file on the server between the decision and the push.
+        if let Some(s) = std::env::var("SCOPY_TEST_PAUSE_BEFORE_PUSH").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs(s));
+        }
         // All the PC's folders go with it, as with a whole-folder scan (folders always; overlap check).
         let mut named = push;
-        named.extend(local.iter().filter(|(_, k)| k.dir).map(|(p, _)| p.clone()));
+        // Not a folder that could not be read here: its metadata (a mode of 000) would go to the server as well.
+        named.extend(local.iter().filter(|(p, k)| k.dir && !is_frozen(p)).map(|(p, _)| p.clone()));
         o.only = Some(std::sync::Arc::new(named));
         eprintln!(
             "[{}] sync {}: up {n} files{}{} -> {}",
@@ -1602,19 +2082,51 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
         lap("decide", &mut times);
         let r = crate::client::push_with(&f.local, &f.remote, &o, &moves, &deletes)?;
         lap("up", &mut times);
-        (out.pushed, out.renamed, out.recycled) = (n as u64, r.renamed, r.recycled);
+        // Files that were not written keep their last synced state: the next round decides on them again. One that
+        // changed on the server meanwhile is no failure: the next round sees both changes (a conflict copy).
+        let mut changed_there = 0;
+        for (p, why) in &r.failed {
+            match prev.get(p) {
+                Some(k) => expect.insert(p.clone(), *k),
+                None => expect.remove(p),
+            };
+            if why == crate::dest::LEFT_CHANGED {
+                changed_there += 1;
+            } else {
+                out.failed.push(format!("{p}: {why}"));
+            }
+        }
+        if changed_there > 0 {
+            eprintln!("[{}] sync {}: {changed_there} files changed on the server since this round looked: not replaced, decided again next round", crate::util::utc_stamp(), f.name);
+        }
+        (out.pushed, out.renamed, out.recycled) = ((n.saturating_sub(r.failed.len())) as u64, r.outcome.renamed, r.outcome.recycled);
     }
     if !pull.is_empty() || new_dir_there {
         let n = pull.len();
         // Folders only the server has are named too (a named pull creates nothing else).
         pull.extend(remote.iter().filter(|(p, k)| k.dir && !local.contains_key(*p)).map(|(p, _)| p.clone()));
         let mut o = pull_opts.clone();
+        // What this round saw here, per file it fetches: a file the user saves (or makes) before its data arrives is
+        // left, and the next round decides again (a conflict copy, not a lost edit). A conflict's
+        // file was just renamed away: nothing may be there.
+        if std::env::var_os("SCOPY_TEST_NO_EXPECT").is_none() {
+            let seen: HashMap<String, Option<(u64, i64)>> = pull
+                .iter()
+                .filter(|p| !is_dir(&remote, p))
+                .map(|p| (p.clone(), if conflicts.contains(p) { None } else { file(&local, p).map(|l| (l.size, l.mtime)) }))
+                .collect();
+            o.expect_here = Some(std::sync::Arc::new(seen));
+        }
         o.only = Some(std::sync::Arc::new(pull));
         eprintln!("[{}] sync {}: down {n} files <- {}", crate::util::utc_stamp(), f.name, f.remote);
         // A file the server is still writing (a copy onto the share in progress) arrives incomplete and is not
         // written here: it keeps its last synced state, and the feed's next ping (or round) fetches it once done.
         lap("decide", &mut times);
-        let crate::client::Pulled { unfinished, versions } = crate::client::pull_with(&f.remote, &f.local, &o, true)?;
+        // Test hook: time to change a file here between the decision and the pull.
+        if let Some(s) = std::env::var("SCOPY_TEST_PAUSE_BEFORE_PULL").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs(s));
+        }
+        let crate::client::Pulled { unfinished, versions, failed } = crate::client::pull_with(&f.remote, &f.local, &o, true)?;
         lap("down", &mut times);
         // A fetched file is here as the server had it when the pull read it, which may be newer than the listing
         // (a file still being written there): that is the version both sides had, or the next round takes the
@@ -1634,7 +2146,23 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
                 };
             }
         }
-        out.pulled = (n - unfinished.len()) as u64;
+        for (p, why) in &failed {
+            match prev.get(p) {
+                Some(k) => expect.insert(p.clone(), *k),
+                None => expect.remove(p),
+            };
+            out.failed.push(format!("{p}: {why}"));
+        }
+        out.pulled = n.saturating_sub(unfinished.len() + failed.len()) as u64;
+    }
+    if !out.failed.is_empty() {
+        eprintln!(
+            "[{}] sync {}: {} files could not be synced (their last synced state is kept, tried again next round): {}",
+            crate::util::utc_stamp(),
+            f.name,
+            out.failed.len(),
+            out.failed.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+        );
     }
     if deleted_here + out.pushed + out.pulled + out.recycled + out.renamed > 0 {
         eprintln!(
@@ -1653,6 +2181,10 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
         let _ = fs::remove_file(&confirm); // used (or not needed any more)
     }
     let _ = fs::remove_file(&restore);
+    if held_here == 0 {
+        let _ = fs::remove_file(&delete_ok);
+    }
+    let _ = fs::remove_file(&send_again);
 
     // The next round's `prev`: what both sides now have, with this PC's file ids (for the next moves). A file that
     // changed here during the round keeps the version that was synced, so the next round sends the change.
@@ -1690,8 +2222,9 @@ fn sync_folder(f: &ClientFolder, opts: &crate::client::ClientOptions, pull_opts:
             (p, k)
         })
         .collect();
-    if saved.as_ref() != Some(&state) {
-        save_state(&f.name, &state);
+    // The removals of this round are in the state now: their intent list goes (only once the state is on disk).
+    if saved.as_ref() == Some(&state) || save_state(&f.name, &state) {
+        let _ = fs::remove_file(deleting_path(&f.name));
     }
     out.state = state;
     out.cursor = cursor;
@@ -1920,6 +2453,55 @@ mod tests {
         fs::remove_dir_all(&t).unwrap();
     }
 
+    #[test]
+    fn names_that_differ_only_in_case_are_left_out_on_windows() {
+        // A Linux server's Readme.md and README.md are one file on Windows; the second was taken
+        // for "gone here" and deleted on the server.
+        let k = Known { size: 1, mtime: 1, dir: false, id: 0, rid: 0 };
+        let d = Known { dir: true, ..k };
+        let remote: State = [("Readme.md", k), ("README.md", k), ("docs", d), ("Docs", d), ("docs/a.txt", k), ("Docs/b.txt", k), ("other.txt", k)]
+            .into_iter()
+            .map(|(p, k)| (p.to_string(), k))
+            .collect();
+        let clash = case_clashes(&remote);
+        if cfg!(windows) {
+            assert_eq!(clash, vec!["docs".to_string(), "readme.md".to_string()]);
+            assert!(below_any("Docs/b.txt", &clash) && below_any("README.md", &clash));
+            assert!(!below_any("other.txt", &clash) && !below_any("docs2/x", &clash));
+        } else {
+            assert!(clash.is_empty(), "on a case-sensitive PC both spellings are files of their own");
+        }
+    }
+
+    #[test]
+    fn a_deleted_folder_goes_with_the_files_a_round_does_not_see() {
+        // Before 0.28.3 a folder deleted on the PC stayed on the server for its Thumbs.db, and
+        // the next round brought it back to the PC, every time.
+        let t = std::env::temp_dir().join(format!("scopy-test-{}", crate::util::random_hex(4)));
+        let base = t.join("user").join("Pictures");
+        fs::create_dir_all(base.join("trip/raw")).unwrap();
+        fs::create_dir_all(base.join("kept")).unwrap();
+        for f in ["trip/a.jpg", "trip/Thumbs.db", "trip/desktop.ini", "trip/raw/b.tmp", "kept/Thumbs.db", "kept/new.jpg"] {
+            fs::write(base.join(f), b"x").unwrap();
+        }
+        let mt = |p: &str| crate::meta::read(&fs::metadata(base.join(p)).unwrap()).mtime;
+        let deletes = vec![
+            Delete { path: "trip/a.jpg".into(), dir: false, size: 1, mtime: mt("trip/a.jpg") },
+            Delete { path: "trip/raw".into(), dir: true, size: 0, mtime: 0 },
+            Delete { path: "trip".into(), dir: true, size: 0, mtime: 0 },
+            Delete { path: "kept".into(), dir: true, size: 0, mtime: 0 }, // new.jpg was added meanwhile
+        ];
+        assert_eq!(apply_deletes(&base, &deletes), (3, 1));
+        assert!(!base.join("trip").exists(), "the folder stayed for files the PC never sees");
+        assert!(base.join("kept/new.jpg").exists());
+        let bin = t.join("user").join(".scopy-recycle").join("Pictures");
+        let stamp = fs::read_dir(&bin).unwrap().next().unwrap().unwrap().path();
+        for f in ["trip/a.jpg", "trip/Thumbs.db", "trip/desktop.ini", "trip/raw/b.tmp"] {
+            assert!(stamp.join(f).exists(), "{f} not in the recycle bin");
+        }
+        fs::remove_dir_all(&t).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn files_in_use_are_recognised() {
@@ -1961,14 +2543,125 @@ mod tests {
     fn files_the_receiver_distrusts_are_sent_again_never_fetched() {
         let mut held = 0;
         // Same size and time on both sides (zero-filled there after a reset): sent again, not taken as synced.
-        assert_eq!(untrusted(Act::Synced, true, &mut held), Act::Push);
-        assert_eq!(untrusted(Act::Pull, true, &mut held), Act::Push);
-        assert_eq!(untrusted(Act::Conflict, true, &mut held), Act::Push);
-        // Only the server has it: not fetched, decided again next round.
-        assert_eq!(untrusted(Act::Pull, false, &mut held), Act::Gone);
-        // Deleted here: the delete still goes to the server.
-        assert_eq!(untrusted(Act::DeleteRemote, false, &mut held), Act::DeleteRemote);
-        assert_eq!(held, 1);
+        assert_eq!(untrusted(Act::Synced, true, false, &mut held), Act::Push);
+        assert_eq!(untrusted(Act::Pull, true, false, &mut held), Act::Push);
+        assert_eq!(untrusted(Act::Conflict, true, false, &mut held), Act::Push);
+        // Only the server has it, this PC never had it: not fetched, decided again next round.
+        assert_eq!(untrusted(Act::Pull, false, false, &mut held), Act::Gone);
+        // Deleted here: the delete still goes to the server, also when the server's (bad) copy is newer than the
+        // last synced one (it used to wait for ever).
+        assert_eq!(untrusted(Act::DeleteRemote, false, true, &mut held), Act::DeleteRemote);
+        assert_eq!(untrusted(Act::Pull, false, true, &mut held), Act::DeleteRemote);
+        // Removed here by an unfinished round of this agent, not by the user: neither fetched nor deleted there.
+        assert_eq!(untrusted(Act::DeleteRemote, false, false, &mut held), Act::Gone);
+        assert_eq!(held, 2);
+    }
+
+    #[test]
+    fn files_an_interrupted_download_may_have_left_empty_are_fetched_again_never_sent() {
+        // Same size and time as the server's (zero-filled here after a crash of this PC): fetched again.
+        assert_eq!(untrusted_here(Act::Synced, true), Some(Act::Pull));
+        // Gone from the server and different from the last synced version: kept here, not sent.
+        assert_eq!(untrusted_here(Act::Push, false), None);
+        // The server still has the last synced version: the change here is the user's.
+        assert_eq!(untrusted_here(Act::Push, true), Some(Act::Push));
+        // Everything else as usual (a conflict keeps this PC's copy next to the server's).
+        assert_eq!(untrusted_here(Act::Conflict, true), Some(Act::Conflict));
+        assert_eq!(untrusted_here(Act::Pull, true), Some(Act::Pull));
+        assert_eq!(untrusted_here(Act::DeleteLocal, false), Some(Act::DeleteLocal));
+    }
+
+    #[test]
+    fn suspect_files_follow_the_rounds_moves() {
+        // The receiver lists docs/a.txt as suspect; this PC renamed docs to papers: the round looks at papers/a.txt.
+        let mut suspect: std::collections::HashMap<String, ()> = [("docs/a.txt".to_string(), ())].into_iter().collect();
+        apply_moves_to(&mut suspect, &[Move { from: "docs".into(), to: "papers".into(), dir: true, size: 0, mtime: 0 }]);
+        assert!(suspect.contains_key("papers/a.txt") && !suspect.contains_key("docs/a.txt"));
+    }
+
+    #[test]
+    fn a_suspect_file_below_an_unreadable_folder_is_not_taken_as_gone() {
+        // Neither scan has locked/a.txt or b.txt; locked/ could not be read here, so only b.txt is really gone.
+        let suspect = ["locked/a.txt".to_string(), "b.txt".to_string()];
+        let none = std::collections::HashMap::new();
+        let gone = gone_on_both_sides(suspect.iter(), &none, &none, |p| self_or_ancestors(p).any(|a| a == "locked"));
+        assert_eq!(gone, ["b.txt".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn a_wipe_needs_the_users_word_small_folders_and_partial_deletes_do_not() {
+        assert!(is_wipe(20, 18) && is_wipe(20, 20) && is_wipe(1000, 900));
+        assert!(!is_wipe(20, 17) && !is_wipe(1000, 899));
+        assert!(!is_wipe(19, 19), "below 20 files a folder may be emptied without asking");
+        assert!(!is_wipe(0, 0));
+    }
+
+    #[test]
+    fn removals_of_an_unfinished_round_are_found_after_its_moves() {
+        // The state file names a/x.txt and b.txt; the unfinished round removed a/x.txt. This round moved a -> c.
+        let deleting: std::collections::HashSet<String> = ["a/x.txt".to_string()].into_iter().collect();
+        let mut origin: std::collections::HashMap<String, String> = ["a", "a/x.txt", "b.txt"].iter().map(|k| (k.to_string(), k.to_string())).collect();
+        apply_moves_to(&mut origin, &[Move { from: "a".into(), to: "c".into(), dir: true, size: 0, mtime: 0 }]);
+        let mine = removed_by_unfinished_round(&origin, &deleting);
+        assert_eq!(mine, ["c/x.txt".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_or_cannot_be_read_is_reported_not_taken_for_empty() {
+        let base = std::env::temp_dir().join(format!("scopy-unreadable-{}", crate::util::random_hex(6)));
+        let mut u = Vec::new();
+        assert!(scan_into(&base.join("missing"), &mut u).is_empty());
+        assert_eq!(u, vec![String::new()], "a missing root is reported as \"\"");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(base.join("d/sub")).unwrap();
+            fs::write(base.join("d/sub/a.txt"), b"a").unwrap();
+            fs::write(base.join("d/b.txt"), b"b").unwrap();
+            fs::set_permissions(base.join("d/sub"), fs::Permissions::from_mode(0o000)).unwrap();
+            // As root every folder can be read: nothing to check then.
+            if !crate::meta::is_root() {
+                let mut u = Vec::new();
+                let s = scan_into(&base, &mut u);
+                assert!(s.contains_key("d/b.txt") && s.contains_key("d/sub") && !s.contains_key("d/sub/a.txt"));
+                assert_eq!(u, vec!["d/sub".to_string()]);
+                // The same through restat, for a path the folder watch named.
+                let mut state = s.clone();
+                let mut u = Vec::new();
+                restat_into(&base, &mut state, vec!["d/sub/a.txt".into(), "d".into()], &mut u);
+                assert!(u.contains(&"d/sub".to_string()), "{u:?}");
+            }
+            fs::set_permissions(base.join("d/sub"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_delta_never_names_a_file_below_a_folder_the_user_cannot_read() {
+        // The Windows receiver's folder watch runs as the service (notify opens the folder in its
+        // own thread), so the change log can hold names from a folder the user cannot read. The delta looks at every
+        // changed path as the user, through every folder above it (on Windows by listing each one): one it cannot read
+        // makes it give up (None: the full listing, which fails and names only the place), so such a name never
+        // reaches the PC, not even as "removed".
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if crate::meta::is_root() {
+                return; // root reads every folder
+            }
+            let base = std::env::temp_dir().join(format!("scopy-test-{}", crate::util::random_hex(6)));
+            fs::create_dir_all(base.join("d/secret")).unwrap();
+            fs::write(base.join("d/secret/payroll.xlsx"), b"x").unwrap();
+            fs::write(base.join("d/ok.txt"), b"ok").unwrap();
+            fs::set_permissions(base.join("d/secret"), fs::Permissions::from_mode(0o000)).unwrap();
+            let delta = |p: &[&str]| crate::server::delta(&base, p.iter().map(|s| s.to_string()).collect());
+            assert!(delta(&["d/ok.txt", "d/secret/payroll.xlsx"]).is_none());
+            assert!(delta(&["d/secret/gone.xlsx"]).is_none(), "a name there must not come back as removed");
+            let (removed, entries) = delta(&["d/ok.txt"]).unwrap();
+            assert_eq!((removed, entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>()), (vec!["d/ok.txt".to_string()], vec!["d/ok.txt"]));
+            fs::set_permissions(base.join("d/secret"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 
     #[test]
@@ -1999,9 +2692,39 @@ mod tests {
 
     #[test]
     fn conflict_copies_keep_the_extension() {
-        let c = conflict_name("docs/report.final.docx");
+        let c = conflict_name("docs/report.final.docx", 1);
         assert!(c.starts_with("docs/report.final (conflict ") && c.ends_with(").docx"), "{c}");
-        assert!(conflict_name("README").starts_with("README (conflict "));
+        assert!(conflict_name("README", 1).starts_with("README (conflict "));
+    }
+
+    #[test]
+    fn a_conflict_copy_or_a_move_never_replaces_a_file() {
+        // Names are stamped to the second, and a check before a rename leaves a moment open.
+        let base = std::env::temp_dir().join(format!("scopy-test-{}", crate::util::random_hex(6)));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), b"first").unwrap();
+        let one = set_aside(&base, "a.txt").unwrap();
+        // The same file in conflict again within the same second, with a file at its conflict name already.
+        fs::write(base.join("a.txt"), b"second").unwrap();
+        let users = conflict_name("a.txt", 2);
+        fs::write(base.join(&users), b"the user's").unwrap();
+        let two = set_aside(&base, "a.txt").unwrap();
+        // Whatever second each fell into, nothing was replaced.
+        assert_eq!(fs::read(base.join(&one)).unwrap(), b"first");
+        assert_eq!(fs::read(base.join(&two)).unwrap(), b"second");
+        assert_eq!(fs::read(base.join(&users)).unwrap(), b"the user's");
+        assert!(!base.join("a.txt").exists());
+        // rename_new refuses a target that exists, also for a folder move.
+        fs::create_dir_all(base.join("d1")).unwrap();
+        fs::create_dir_all(base.join("d2")).unwrap();
+        fs::write(base.join("x.txt"), b"x").unwrap();
+        fs::write(base.join("y.txt"), b"y").unwrap();
+        assert_eq!(crate::meta::rename_new(&base.join("x.txt"), &base.join("y.txt")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(base.join("y.txt")).unwrap(), b"y");
+        assert!(crate::meta::rename_new(&base.join("d1"), &base.join("d2")).is_err());
+        crate::meta::rename_new(&base.join("x.txt"), &base.join("z.txt")).unwrap();
+        assert_eq!(fs::read(base.join("z.txt")).unwrap(), b"x");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -2290,7 +3013,9 @@ mod tests {
             mv("gone.txt", "x.txt", false, 1, 0),           // not there: skipped
             mv("A.txt", "z.txt", false, 5, 0),              // changed since: skipped
         ];
-        assert_eq!(apply_moves(&t, &base, &moves), (2, 3));
+        let (done, skipped) = apply_moves(&t, &base, &moves);
+        assert_eq!((done.len(), skipped), (2, 3));
+        assert_eq!(done[0], ("docs".to_string(), "new/papers".to_string()), "the moves done are returned (job records follow them)");
         assert_eq!(fs::read(base.join("new/papers/b.txt")).unwrap(), b"bb");
         assert!(!base.join("docs").exists() && base.join("taken.txt").exists());
         assert!(fs::read_dir(&base).unwrap().flatten().any(|e| e.file_name() == "A.txt"));
@@ -2310,6 +3035,29 @@ mod tests {
         let m = detect_moves(&before, &scan_state(&t));
         assert_eq!((m.len(), m[0].from.as_str(), m[0].to.as_str()), (1, "sub", "renamed"));
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_state_file_cut_short_or_changed_fails_its_check() {
+        let p = std::env::temp_dir().join(format!("scopy-checked-{}.tsv", crate::util::random_hex(4)));
+        let body = "1:0\tf\t3\t100\ta.txt\n2:0\td\t0\t0\tsub\n";
+        let sum = write_checked(&p, body).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(matches!(checked(&text), Checked::Good(b, s) if b == body && s == sum), "{text}");
+        // Cut short at a line end (the trailer lost), at any point, a byte changed: all fail.
+        let cut = &text[..text.rfind("#end").unwrap()];
+        assert!(matches!(checked(cut), Checked::Bad));
+        assert!(matches!(checked(&text[..text.len() - 3]), Checked::Bad));
+        assert!(matches!(checked(&text.replace("a.txt", "b.txt")), Checked::Bad));
+        assert!(matches!(checked(&text.replacen("\t3\t", "\t4\t", 1)), Checked::Bad));
+        // A file from before 0.28.5, and one filled with zeros: no header.
+        assert!(matches!(checked(body), Checked::Old));
+        assert!(matches!(checked("\0\0\0\0"), Checked::Old));
+        // An empty listing is a good one.
+        let sum = write_checked(&p, "").unwrap();
+        assert!(matches!(checked(&fs::read_to_string(&p).unwrap()), Checked::Good("", s) if s == sum));
+        assert!(!PathBuf::from(format!("{}.tmp", p.display())).exists());
+        fs::remove_file(&p).unwrap();
     }
 
     #[test]

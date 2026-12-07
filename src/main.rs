@@ -83,9 +83,10 @@ enum Cmd {
         mode: String,
         path: PathBuf,
     },
-    /// Ask a receiver about a push job, e.g. one sent with --detach: scopy status fileserver <job-id>
+    /// Ask a receiver about a push job, e.g. one sent with --detach: scopy status fileserver <job-id>. Only the user
+    /// who started the job is told about it.
     Status {
-        /// Server name or address of the receiver.
+        /// Server name or address of the receiver; `[user@]host::` for a Linux daemon (signs in through SSH).
         host: String,
         /// The job id printed by `scopy send --detach`.
         job: String,
@@ -139,6 +140,25 @@ enum SyncCmd {
         /// Started by the sync service: output goes to sync.log next to sync.toml.
         #[arg(long, hide = true)]
         background: bool,
+    },
+    /// Decide about deletes a round holds back: it holds them when it would delete nearly a whole folder at once on
+    /// one side, or more files on the server than the limit set in the tray's Options. Takes effect with the
+    /// folder's next round.
+    Decide {
+        /// The folder, as enrolled (e.g. Documents).
+        folder: String,
+        /// Files deleted on the server: delete them on this PC too (into this PC's recycle bin).
+        #[arg(long)]
+        delete_here: bool,
+        /// Files deleted on the server: send this PC's copies to the server again.
+        #[arg(long)]
+        send_again: bool,
+        /// Files deleted on this PC: delete them on the server too (into the server's recycle bin).
+        #[arg(long)]
+        delete_there: bool,
+        /// Files deleted on this PC: copy them back from the server.
+        #[arg(long)]
+        restore_here: bool,
     },
     /// Test tool: claims files as open on another PC (`--pc`) for `--secs` seconds, like a second notebook would.
     #[command(hide = true)]
@@ -206,8 +226,10 @@ struct ServeArgs {
     /// Tests only: seconds a sign-in token is accepted (default 12 h).
     #[arg(long, hide = true)]
     token_lifetime: Option<u64>,
-    /// Linux, running as root: also accept clients without a token (the SMB ticket of a Windows client through
-    /// Samba). They write as root, so this is off by default.
+    /// Also serve clients that did not sign in (Windows: no Windows sign-in; Linux daemon: no token), with the SMB
+    /// ticket as the only access check. They work with the receiver's rights (LocalSystem or root) below the folder
+    /// they prove, whatever the permissions there, so this is off by default. For an admin's migration, or a Linux
+    /// client sending to a Windows receiver.
     #[arg(long)]
     allow_ticket: bool,
 }
@@ -312,8 +334,8 @@ struct CopyArgs {
     #[arg(long)]
     force: bool,
     /// Push: let the receiver take up to this many MB into RAM and write in the background (for UPS-backed
-    /// servers). "auto" = half the server's free RAM (256 MB..16 GB). The client still waits until
-    /// everything is committed, unless --detach.
+    /// servers). "auto" = half the server's free RAM (256 MB..16 GB). The receiver allows at most half its
+    /// RAM, for all jobs together. The client still waits until everything is committed, unless --detach.
     #[arg(long, value_parser = parse_stage, default_value = "0")]
     stage: u32,
     /// Push: return as soon as the server has everything in RAM; check the outcome with `scopy status`.
@@ -393,6 +415,8 @@ impl CopyArgs {
             only: None,
             pc: String::new(),
             tokens: None,
+            expect_here: None,
+            expect_there: None,
             exclude: self.exclude.clone(),
         }
     }
@@ -501,6 +525,9 @@ fn main() -> Result<()> {
         Cmd::Sync { action: SyncCmd::Enable { server, folder, port } } => sync::enable(&server, port, &folder).context("enrolment failed"),
         Cmd::Sync { action: SyncCmd::Run { once, background } } => sync::run(once, background),
         Cmd::Sync { action: SyncCmd::Claim { folder, path, pc, secs } } => sync::claim_test(&folder, &path, &pc, secs),
+        Cmd::Sync { action: SyncCmd::Decide { folder, delete_here, send_again, delete_there, restore_here } } => {
+            sync::decide_held(&folder, delete_here, send_again, delete_there, restore_here)
+        }
         #[cfg(windows)]
         Cmd::Sync { action: SyncCmd::Service { action } } => match action {
             SyncServiceCmd::Install => syncsvc::install(),

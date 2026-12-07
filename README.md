@@ -81,6 +81,7 @@ scopy serve                             # shares are discovered automatically (r
 scopy serve --share photos=D:\Photos    # add/override a mapping
 scopy serve --log C:\scopy\serve.log    # log to a file instead of the console
 scopy serve --allow-sink                # test receivers only: accept `send --sink` benchmark jobs
+scopy serve --allow-ticket              # also serve clients without a sign-in (with the service's rights; see Security)
 ```
 
 On your PC:
@@ -93,15 +94,15 @@ scopy get  \\server\share\folder D:\dst     # pull: contents of folder land in D
 | Option | Default | Meaning |
 |---|---|---|
 | `--profile <bulk\|interactive\|sync>` | `bulk` | Defaults for the kind of job. **bulk**: max throughput, everything tuned automatically. **interactive**: 4 streams, small files first, 4 readers / 8 writers, zstd 1 — light on servers, quick feedback. **sync**: 2 streams, 2 readers / 4 writers — minimal impact. Explicit options override the profile. |
-| `--stage <MB\|auto>` | `0` (off) | Push: the receiver takes up to this much into RAM and writes in the background (for UPS-backed servers). `auto` = half the receiver's free RAM, 256 MB–16 GB. The client is told **received** (all in server RAM) and then **committed** (written and flushed to disk, verified if asked). After a crash or restart, `scopy status` reports the job as **interrupted**; run the copy again (see *Crash safety*). |
-| `--detach` | off | Push: return after **received**; check the outcome later with `scopy status <server> <job-id>` (committing / committed / interrupted). |
+| `--stage <MB\|auto>` | `0` (off) | Push: the receiver takes up to this much into RAM and writes in the background (for UPS-backed servers). `auto` = half the receiver's free RAM, 256 MB–16 GB. A receiver allows at most half its RAM, for all jobs together (more is waited for). The client is told **received** (all in server RAM) and then **committed** (written and flushed to disk, verified if asked). After a crash or restart, `scopy status` reports the job as **interrupted**; run the copy again (see *Crash safety*). |
+| `--detach` | off | Push: return after **received**; check the outcome later with `scopy status <server> <job-id>` (committing / committed / interrupted; `[user@]host::` for a Linux daemon). Only the user who started the job is told about it (0.28.9). |
 | `--readers N`, `--writers N` | auto | Fix the reader (source) / writer (destination) thread count; default is hill-climbing on scopy's own throughput. |
 | `--disk-order <auto\|on\|off>` | auto | Read in on-disk order (NTFS file ID / inode) when a sampled read latency shows a cold spinning-disk source. |
 | `--compress <1-19\|off\|auto>` | `auto` (bulk), `1` (interactive), `3` (sync) | zstd level. `auto` starts at 1 and moves between 1 and 9 every 5 s from scopy's own signals: harder while the streams wait on the link, the CPU has room and the receiver keeps up (live feedback from the receiver's writer queue / RAM stage); lighter while compression takes most of the streams' time. Push only (a pull uses 1). Already-compressed types (zip, 7z, jpg, pdf, docx…) are always sent as-is, and types that turn out not to shrink stop being compressed. |
 | `--order <auto\|small-first\|mixed>` | `auto` | Send order. `small-first`: compressible small files, then already-compressed small files, then big files. `mixed`: big files interleaved by byte share. `auto`: starts small-first, measures the wire rate with and without big files mixed in, and mixes only if that's ≥15% faster (i.e. something other than the link limits the small files); re-checks every minute. |
 | `--dict` | off | Train a shared zstd dictionary for many small files (measured: no gain on real data so far). |
 | `--verify` | off | BLAKE3-check every piece after it is written (read back from disk). |
-| `--force` | off | Copy everything, even files that already match by size and modified time. |
+| `--force` | off | Copy everything, even files that already match by size and modified time (within 1 ms; within 2 s on a FAT/exFAT target, which keeps times in 2 s steps, since 0.28.10). |
 | `--no-meta` | off | Only keep the modified time (skip creation time, attributes, folder times). |
 | `--sink` | off | **Benchmark only** (push): the receiver takes in, decompresses and checks everything (BLAKE3 in memory with `--verify`) and creates the folders, but discards the file data — **nothing is written**. Measures network, CPU and protocol without loading the storage. The report says `SINK`. Only accepted by a receiver started with `--allow-sink`; numbers come out a little optimistic, because the receiver's writers don't compete for CPU. |
 | `--retries N` | `2` | Extra rounds for files that didn't arrive completely. |
@@ -117,6 +118,7 @@ From an elevated prompt on the server:
 ```
 scopy service install --share data=D:\Data     # installs + starts, runs as LocalSystem, logs next to the exe
 scopy service install --allow-sink            # test receivers only (see --sink)
+scopy service install --allow-ticket          # clients without a sign-in too (an admin's migration; see Security)
 scopy service uninstall
 ```
 
@@ -146,7 +148,11 @@ this PC's as `name (conflict PC time).ext`. A file a program has open is never d
 it: that waits until it is closed (the tray shows "Waiting for open files"), and if it was saved meanwhile, the change
 wins. An Office document open on a PC is locked on the server for everyone else (like a file open on a share): Word
 on a terminal server or another PC opens it read-only ("locked for editing by …") until it is closed, or until the
-lease (`lock_minutes` in the receiver's scopy.toml, 120 min) runs out after the PC went silent. The tray's Options: server check interval, ask before deleting many files
+lease (`lock_minutes` in the receiver's scopy.toml, 120 min) runs out after the PC went silent. A round never deletes nearly a whole folder at once on either side without asking (90 % or more of its files, from
+20 files on): the tray app, or `scopy sync decide <folder> --delete-here | --send-again | --delete-there |
+--restore-here`, says what should happen. A folder on the PC that can't be read is left alone (nothing below it is
+synced until it can be read again), and a sync folder that is missing on the server is an error, never an empty
+folder. The tray's Options: server check interval, ask before deleting many files
 (off by default), which folders sync.
 
 ### Linux: SSH mode
@@ -218,21 +224,39 @@ Cross-compile e.g. with [cargo-zigbuild](https://github.com/rust-cross/cargo-zig
    hidden `name.scopy-journal` and moved into place when complete. At the end everything is flushed to disk
    before the job reports **committed**.
 6. **Retries.** If a connection drops, the client reconnects; after each round the destination reports what is
-   still missing and only that is sent again. TCP keepalive ends connections to a peer that died.
+   still missing and only that is sent again. The destination ends a round only when every data connection that
+   joined has ended and its data is written (0.27.2), and it counts a chunk that arrives twice once. TCP keepalive
+   ends connections to a peer that died.
 
 ### Crash safety
 
 Tested by power-cutting the receiver VM in the middle of jobs ([BENCHMARKS.md](BENCHMARKS.md)):
 - **Committed means on disk**: one flush of the whole volume at the end (Linux: `syncfs`, any user may do it);
-  on Windows without the rights for that (a normal user), each file is synced right after it is written.
+  on Windows without the rights for that (a normal user), each file is synced right after it is written, and
+  before it gets its time: a crash can leave a file without its time, never with the right time and no data.
+- **Replaced files keep their old version until the new one is on disk** (0.28.9): a new version of an existing
+  small file is written beside it (`<name>.scopy-part`) and takes its name only after a flush (every 1,000 files and
+  at the end of the job). A power cut, a full disk or a damaged transfer leaves each file old or new, never neither,
+  and nobody sees a half-written file. Kept from the old file: on Windows its ACL, attributes, creation time and
+  streams (ReplaceFileW), on Linux its owner and mode. Files with a second name (hard links) and Linux files with ACLs
+  or other extended attributes are still overwritten in place. Big files always went through a part file.
+- **Small jobs flush only their own files** (Windows, 0.28.12): a job of up to 64 small files flushes each file as it
+  is written instead of the whole volume, so it does not wait for (or push out) other users' cached data.
+- **Big files on NTFS are written without zero-filling** (0.28.11): the part file is sparse while its chunks arrive in
+  any order, and stops being sparse when complete.
 - **Job records**: from the plan until its final flush, a job keeps a record (`scopy-pending\` next to the
   receiver's exe) of the files it is writing, synced to disk before any data flows. If it is interrupted, the next
   copy to the same destination re-sends those files even if size and time already match — after a power cut a file
-  can keep its size and time without its data.
+  can keep its size and time without its data. Since 0.28.1 "the same destination" is any spelling of it (another
+  case on Windows, `\\?\`, `/` or `\`), and a copy to a folder above or below it re-sends the files that lie in its
+  own folder.
 - **SSH mode**: the session keeps its records per user (`~/.local/state/scopy/pending`) and stays until every
   push is on disk, also after a `--detach` client has left (crash-tested with hard resets).
 - **Pulls too**: `scopy get` keeps the same records on the PC (`%LOCALAPPDATA%\scopy\pending`), so a crash of the PC
-  during a pull is handled the same way.
+  during a pull is handled the same way. Sync rounds read them as well (0.27.1): a file a cut-off download may have
+  left without its data is fetched again, never taken as synced or sent to the server.
+- **Records follow renames**: a file a cut-off upload may have left without its data stays marked when a sync round
+  renames or moves its folder, and is sent again there; one the PC deleted is deleted on the server too.
 - **Big files** resume from their journal, which only ever claims chunks that were synced to disk.
 - **No hanging**: a client whose receiver dies gives up within about a minute with an error; run the copy again.
 7. **Report.** Phase timings, per-thread time (reading, compressing, network, creating, writing, …) and
@@ -261,7 +285,20 @@ certificates ([DESIGN-TLS.md](DESIGN-TLS.md)); costs ~5–8 % on a CPU-bound 10 
 inside the share: it never reads or writes through a junction or symbolic link below the share root (every file it
 opens is checked by its handle), administrative drive shares (C$, D$) are off unless it runs with
 `--allow-admin-shares`, and `--only-share NAME` limits it to chosen shares. Since 0.11 the client signs in as the Windows user (Kerberos, bound to the TLS session)
-and the receiver reads and writes **as that user**: NTFS permissions, owner and quotas apply exactly as over SMB. Don't expose port 7788 to the internet.
+and the receiver reads and writes **as that user**: NTFS permissions, owner and quotas apply exactly as over SMB.
+Since 0.28 a receiver refuses a client that does not sign in (one could choose not to, and then worked with the
+service's rights below the folder it proved); `scopy serve --allow-ticket` (also for `scopy service install`) serves
+such clients again, e.g. for an admin's migration or a Linux client sending to a Windows receiver. The Linux daemon
+refuses clients without a token the same way. Since 0.28.1 a connection that has not signed in gets 30 s, small
+buffers and no more (at most 128 such connections from one address and 1,024 in all; more are closed at once), and a
+receiver thread that cannot act as the signed-in user fails its files instead of going on with the service's rights.
+Since 0.28.2 a signed-in client cannot tie up the receiver either: RAM staging is capped at half the receiver's RAM for
+all jobs together, a manifest is not given memory before its entries arrive, and a data connection that stays silent
+for 10 minutes is ended. Since 0.28.3 a receiver that cannot write its job record (its crash protection) refuses
+copies instead of running them unprotected. Since 0.28.9 `scopy status` answers only the user who started the job.
+Since 0.28.4 names that Windows forbids (`a:b`, `what?.txt`, every Maildir) are copied between Linux machines; a
+Windows destination skips such a file with a message and writes the rest.
+Don't expose port 7788 to the internet.
 
 ## License
 

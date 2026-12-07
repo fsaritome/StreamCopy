@@ -39,6 +39,12 @@ pub fn client(r: &mut impl Read, w: &mut impl Write, host: &str, bind: &Binding)
     }
     #[cfg(windows)]
     {
+        // Test hook (`SCOPY_TEST_NO_SIGN_IN`): a client that skips the sign-in, as any client may.
+        if std::env::var_os("SCOPY_TEST_NO_SIGN_IN").is_some() {
+            w.put_u8(METHOD_NONE)?;
+            w.flush()?;
+            return Ok(());
+        }
         w.put_u8(METHOD_NEGOTIATE)?;
         sspi::client(r, w, &format!("HOST/{host}"), &cb_data(bind))
     }
@@ -181,6 +187,12 @@ mod unix {
             let me = Creds { uid: self.uid, gid: self.gid, groups: self.groups.clone() };
             switch(Some(me)).map_err(|e| anyhow::anyhow!("cannot act as {}: {e:#}", self.user))
         }
+
+        /// For tests: a user this process cannot act as (None when it runs as root, which can act as anyone).
+        #[cfg(test)]
+        pub fn unusable() -> Option<Identity> {
+            (!crate::meta::is_root()).then(|| Identity { user: "nobody".into(), uid: 65534, gid: 65534, groups: vec![65534] })
+        }
     }
 
     /// Makes the thread act as `to` (None = the process itself) and returns the guard that switches back.
@@ -192,7 +204,16 @@ mod unix {
             if own.uid != 0 && target.uid != own.uid {
                 bail!("only a receiver running as root can act as another user");
             }
-            apply(&target)?;
+            if let Err(e) = apply(&target) {
+                // A half-done switch (the groups changed, the ids not) is undone; a thread that can't get back to a
+                // known identity must not go on at all.
+                let back = prev.clone().unwrap_or_else(|| own.clone());
+                if apply(&back).is_err() {
+                    eprintln!("fatal: {e:#}; cannot switch the thread back to uid {}", back.uid);
+                    std::process::abort();
+                }
+                return Err(e);
+            }
         }
         CURRENT.with(|c| *c.borrow_mut() = to);
         Ok(Act { prev })
@@ -490,8 +511,10 @@ mod sspi {
 
     impl Drop for Identity {
         fn drop(&mut self) {
-            // SAFETY: we own the token handle.
-            unsafe { CloseHandle(self.token as HANDLE) };
+            if self.token != 0 {
+                // SAFETY: we own the token handle.
+                unsafe { CloseHandle(self.token as HANDLE) };
+            }
         }
     }
 
@@ -539,8 +562,14 @@ mod sspi {
             Ok(s)
         }
 
+        /// For tests: a user this process cannot act as (no token).
+        #[cfg(test)]
+        pub fn unusable() -> Option<Identity> {
+            Some(Identity { token: 0, user: "nobody".into() })
+        }
+
         pub fn enter(&self) -> Result<Act> {
-            // SAFETY: the token is a valid impersonation token for the lifetime of `self`.
+            // SAFETY: the token is a valid impersonation token for the lifetime of `self` (0 in tests: refused).
             if unsafe { ImpersonateLoggedOnUser(self.token as HANDLE) } == 0 {
                 bail!("cannot act as {}: {}", self.user, std::io::Error::last_os_error());
             }

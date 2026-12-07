@@ -58,6 +58,12 @@ pub struct ClientOptions {
     pub mirror: bool,
     /// Sync rounds: only these files (relative paths) are sent (push) or fetched (pull); folders always. None = all.
     pub only: Option<Arc<std::collections::HashSet<String>>>,
+    /// Sync pulls: the version of each file the round saw here and may replace (None = nothing was there). A file
+    /// that changed since is left and reported as unfinished (dest::LEFT_CHANGED).
+    pub expect_here: Option<Arc<std::collections::HashMap<String, Option<(u64, i64)>>>>,
+    /// Sync pushes: the version of each file the round saw on the receiver and may replace there (None = nothing was
+    /// there); the receiver leaves a file that changed since (protocol 23).
+    pub expect_there: Option<Arc<std::collections::HashMap<String, Option<(u64, i64)>>>>,
     /// Sync rounds: this PC's name (the receiver lets this PC's own open-file locks step aside for its push).
     pub pc: String,
     /// The sync agent: access tokens the receiver handed out, by (folder, write) — shown instead of proving access
@@ -176,7 +182,54 @@ fn join_data(host: &str, port: u16, sid: &str, bind: &Binding) -> Result<Conn> {
     w.put_str(&tls::join_token(bind, sid))?;
     w.flush()?;
     r.get_status()?;
+    if lose_ok() {
+        bail!("test hook: the receiver's OK for this data connection counts as lost");
+    }
     Ok((r, w))
+}
+
+/// Test hook (`SCOPY_TEST_LOSE_OK=1,3`): those data connections of this process (counted from 1) get the receiver's
+/// OK and then fail as if it had been lost on the way: the receiver has them as joined, the client does not count
+/// them for the round.
+fn lose_ok() -> bool {
+    static JOINS: AtomicU32 = AtomicU32::new(0);
+    static LOSE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let lose = LOSE.get_or_init(|| {
+        std::env::var("SCOPY_TEST_LOSE_OK").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect()
+    });
+    !lose.is_empty() && lose.contains(&(JOINS.fetch_add(1, Ordering::Relaxed) + 1))
+}
+
+/// Test hook (`SCOPY_TEST_SILENT_DATA=<secs>`): one more data connection joins the push and then sends nothing for
+/// that long; the push waits for it before it returns, so the connection stays open even if the push fails
+/// (the receiver's end of the job waited for such a connection as long as it stayed open).
+struct SilentData(Option<thread::JoinHandle<()>>);
+
+impl Drop for SilentData {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn silent_data(host: &str, port: u16, sid: &str, bind: &Binding) -> SilentData {
+    let Some(secs) = std::env::var("SCOPY_TEST_SILENT_DATA").ok().and_then(|v| v.parse::<u64>().ok()) else {
+        return SilentData(None);
+    };
+    match join_data(host, port, sid, bind) {
+        Ok(conn) => {
+            eprintln!("test hook: one more data connection joined and stays silent for {secs} s");
+            SilentData(Some(thread::spawn(move || {
+                thread::sleep(Duration::from_secs(secs));
+                drop(conn);
+            })))
+        }
+        Err(e) => {
+            eprintln!("test hook: the silent data connection did not join: {e:#}");
+            SilentData(None)
+        }
+    }
 }
 
 fn planned_bytes(entries: &[Entry], plan: &[PlanItem]) -> u64 {
@@ -200,7 +253,7 @@ pub fn push(src: &Path, dest: &str, o: &ClientOptions) -> Result<()> {
 
 /// A push; for a sync round (`o.mirror`) the PC's moves and deletes go first, and the result says what the
 /// receiver did besides copying (renamed, recycled).
-pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], deletes: &[Delete]) -> Result<MirrorOutcome> {
+pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], deletes: &[Delete]) -> Result<Pushed> {
     let start = Instant::now();
     let phases = Phases::default();
     let (unc_host, share, sub) = parse_unc(dest)?;
@@ -279,6 +332,7 @@ pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], dele
         put_moves(&mut cw, moves)?;
         put_deletes(&mut cw, deletes)?;
         cw.put_str(&o.pc)?;
+        put_expected(&mut cw, o.expect_there.as_deref().unwrap_or(&Default::default()))?;
     }
     put_manifest(&mut cw, &manifest)?;
     cw.flush()?;
@@ -330,6 +384,7 @@ pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], dele
         })
     });
 
+    let _silent = silent_data(&host, o.port, &sid, &bind);
     let t = Instant::now();
     let mut decisions = Vec::new();
     for round in 0..=o.retries {
@@ -414,7 +469,7 @@ pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], dele
     if o.detach {
         println!("detached: the server keeps committing job {sid}");
         println!("check with: scopy status {host} {sid}");
-        return Ok(MirrorOutcome::default());
+        return Ok(Pushed::default());
     }
     let t = Instant::now();
     cr.get_status()?;
@@ -448,11 +503,38 @@ pub fn push_with(src: &Path, dest: &str, o: &ClientOptions, moves: &[Move], dele
         .concat(),
         policy: Some(&ctx.policy),
         order: [order_line(o.order, &decisions), why, format!("tuning: {readers_summary}; {}", level_summary(o.level, &ctx))].join("\n       "),
-        errors: local_errors.into_iter().chain(remote_errors).collect(),
+        errors: local_errors.iter().cloned().chain(remote_errors).collect(),
     };
     report.print();
+    // A sync round: the files that failed are its business, not an error of the whole round (it keeps their last
+    // synced state and tries them again next round). Whole-job failures returned above already.
+    if o.mirror {
+        let failed = per_file(&res.errors, &manifest, &local_errors);
+        return Ok(Pushed { outcome, failed });
+    }
     report.into_result()?;
-    Ok(outcome)
+    Ok(Pushed { outcome, failed: Vec::new() })
+}
+
+/// What a push did, for a sync round.
+#[derive(Default)]
+pub struct Pushed {
+    pub outcome: MirrorOutcome,
+    /// Files that were not written (`path`, why); only for a sync round, which keeps their last synced state.
+    pub failed: Vec<(String, String)>,
+}
+
+/// The files of a job that the destination did not write, each with a reason: the sending side's message for that
+/// file where there is one (it says why it was not sent, e.g. "Permission denied"), else the destination's.
+fn per_file(errors: &[(u32, String)], manifest: &[Entry], sender: &[String]) -> Vec<(String, String)> {
+    errors
+        .iter()
+        .filter_map(|(i, m)| {
+            let p = &manifest.get(*i as usize)?.path;
+            let why = sender.iter().find_map(|e| e.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix(": "))).unwrap_or(m);
+            Some((p.clone(), why.to_string()))
+        })
+        .collect()
 }
 
 /// Short report line for the compression level.
@@ -646,6 +728,9 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
         eprintln!("{} files of an interrupted earlier copy to this folder are fetched again even if they look up to date", suspect.len());
     }
     sess.set_suspect(suspect);
+    if let Some(m) = &o.expect_here {
+        sess.expect_existing((**m).clone());
+    }
     let mut plan = sess.initial_plan();
     if let Some(only) = &o.only {
         // Files the round did not decide on (e.g. new on the server since its listing) are left for the next round.
@@ -706,7 +791,7 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
         for h in handles {
             let _ = h.join();
         }
-        round_result = sess.wait_round(0);
+        round_result = sess.wait_round().map(|_| ());
         if round_result.is_err() {
             break;
         }
@@ -731,7 +816,9 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
     round_result?;
     if recorded {
         // What arrived without an error is on disk now (finish flushed it): settle this job's and older records.
-        let failed: std::collections::HashSet<&str> = res.errors.iter().map(|(i, _)| manifest[*i as usize].path.as_str()).collect();
+        // A file left because it changed here was not touched: nothing for the record.
+        let failed: std::collections::HashSet<&str> =
+            res.errors.iter().filter(|(_, m)| m != dest::LEFT_CHANGED).map(|(i, _)| manifest[*i as usize].path.as_str()).collect();
         let covered = sess.plan_paths(&full_plan).into_iter().filter(|p| !failed.contains(p.as_str())).collect();
         records.settle(&mut earlier, &key, &covered);
         if failed.is_empty() {
@@ -742,7 +829,7 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
     }
 
     let mut unfinished: Vec<String> = if unfinished_ok {
-        res.errors.iter().filter(|(_, m)| m.starts_with("incomplete")).map(|(i, _)| manifest[*i as usize].path.clone()).collect()
+        res.errors.iter().filter(|(_, m)| m.starts_with("incomplete") || m == dest::LEFT_CHANGED).map(|(i, _)| manifest[*i as usize].path.clone()).collect()
     } else {
         Vec::new()
     };
@@ -755,7 +842,12 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
         unfinished.extend(moved.iter().filter_map(later).filter(|p| !known.contains(p)));
         errors = other;
     }
-    errors.extend(res.errors.iter().filter(|(_, m)| !(unfinished_ok && m.starts_with("incomplete"))).map(|(i, m)| format!("{}: {m}", manifest[*i as usize].path)));
+    errors.extend(
+        res.errors
+            .iter()
+            .filter(|(_, m)| !(unfinished_ok && (m.starts_with("incomplete") || m == dest::LEFT_CHANGED)))
+            .map(|(i, m)| format!("{}: {m}", manifest[*i as usize].path)),
+    );
     let report = Report {
         verb: "received",
         elapsed: start.elapsed(),
@@ -771,11 +863,18 @@ pub fn pull_with(src: &str, dest: &Path, o: &ClientOptions, unfinished_ok: bool)
         errors,
     };
     report.print();
-    report.into_result()?;
+    // A sync round: files that could not be written here are returned (the round keeps their last synced state), not
+    // an error of the whole round.
+    let failed: Vec<(String, String)> = if unfinished_ok {
+        res.errors.iter().filter(|(_, m)| !m.starts_with("incomplete") && m != dest::LEFT_CHANGED).map(|(i, m)| (manifest[*i as usize].path.clone(), m.clone())).collect()
+    } else {
+        report.into_result()?;
+        Vec::new()
+    };
     // The version each file has here now: the server's as this job read it, which can be newer than the listing a
     // sync round decided on (a file still being written there).
     let versions = manifest.iter().filter(|e| e.is_file()).map(|e| (e.path.clone(), (e.size, e.mtime))).collect();
-    Ok(Pulled { unfinished, versions })
+    Ok(Pulled { unfinished, versions, failed })
 }
 
 /// What a pull did, for a sync round.
@@ -784,6 +883,8 @@ pub struct Pulled {
     pub unfinished: Vec<String>,
     /// Size and time (ns) of each file as the server had it when this job read it.
     pub versions: std::collections::HashMap<String, (u64, i64)>,
+    /// Files that could not be written here (`path`, why); the round keeps their last synced state.
+    pub failed: Vec<(String, String)>,
 }
 
 /// A two-way sync listing: the whole folder, or (`removed` = Some) only what changed since the cursor sent.
@@ -887,7 +988,16 @@ pub fn watch(remotes: &[String], port: u16, pc: &str, up: impl FnOnce(), mut cha
 
 /// `scopy status <host> <job>`: asks a receiver how a (detached) push job is doing.
 pub fn status(host: &str, port: u16, job: &str) -> Result<()> {
-    let ((mut r, mut w), _) = connect(host, port, KIND_STATUS)?;
+    // `[user@]host::`: a Linux daemon, which signs users in through SSH as a copy to host::share does (up to 0.28.7
+    // `scopy status` could not ask a daemon at all).
+    let (host, port) = match host.split_once("::") {
+        Some((dest, _)) => crate::ssh::open_daemon(dest)?,
+        None => (host.to_string(), port),
+    };
+    let host = host.as_str();
+    let ((mut r, mut w), bind) = connect(host, port, KIND_STATUS)?;
+    // The receiver tells a signed-in user's job only to that user.
+    auth::client(&mut r, &mut w, host, &bind)?;
     w.put_str(job)?;
     w.flush()?;
     r.get_status()?;
@@ -986,6 +1096,7 @@ impl Report<'_> {
                 "flushed to disk: each file while writing ({:.2}s summed over the writers; no rights for a volume flush)",
                 stat("dest.flush_us") as f64 / 1e6
             ),
+            4 => println!("flushed to disk: each file while writing ({:.2}s summed; a small job, the volume is not flushed for it)", stat("dest.flush_us") as f64 / 1e6),
             _ => {}
         }
         if stat("dest.sink") > 0 {

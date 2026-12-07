@@ -82,10 +82,13 @@ fn view() -> View {
             let errors: Vec<&FolderStatus> = s.folder.iter().filter(|f| !f.last_error.is_empty()).collect();
             let next = if s.next_round > now { format!("next round in {}", span(s.next_round - now)) } else { String::new() };
             let held: Vec<&FolderStatus> = s.folder.iter().filter(|f| f.held > 0).collect();
+            let held_here: Vec<&FolderStatus> = s.folder.iter().filter(|f| f.held_here > 0).collect();
             if paused || s.state == "paused" {
                 (Light::Paused, "Sync paused".into(), "Changes are kept and sent when you resume.".into())
             } else if let Some(h) = held.first() {
                 (Light::Paused, "Deletes held".into(), format!("{} files removed from {} on this PC are still on the server", h.held, h.name))
+            } else if let Some(h) = held_here.first() {
+                (Light::Paused, "Deletes held".into(), format!("{} files removed from {} on the server are still on this PC", h.held_here, h.name))
             } else if let Some(b) = s.folder.iter().find(|f| !f.busy.is_empty()) {
                 let first = b.busy[0].rsplit('/').next().unwrap_or(&b.busy[0]).to_string();
                 let more = if b.busy.len() > 1 { format!(" and {} more", b.busy.len() - 1) } else { String::new() };
@@ -156,12 +159,14 @@ fn set_paused(pause: bool) {
     sync_now();
 }
 
-/// The user's answer to a held delete: removes them on the server too, or brings them back to this PC.
-fn resolve_held(folder: &str, held: u64, delete: bool) {
-    let (q, path) = if delete {
-        (format!("Delete the {held} files removed from {folder} on the server too?\n\nThey go into the server's recycle bin and can be recovered from there."), status::confirm_path(folder))
-    } else {
-        (format!("Copy the {held} files back from the server into {folder} on this PC?"), status::restore_path(folder))
+/// The user's answer to held deletes. Removed on this PC (`here` false): delete them on the server too, or bring them
+/// back to this PC. Removed on the server (`here` true): delete them on this PC too, or send this PC's copies again.
+fn resolve_held(folder: &str, held: u64, here: bool, delete: bool) {
+    let (q, path) = match (here, delete) {
+        (false, true) => (format!("Delete the {held} files removed from {folder} on the server too?\n\nThey go into the server's recycle bin and can be recovered from there."), status::confirm_path(folder)),
+        (false, false) => (format!("Copy the {held} files back from the server into {folder} on this PC?"), status::restore_path(folder)),
+        (true, true) => (format!("Delete the {held} files removed from {folder} on the server on this PC too?\n\nThey go into this PC's recycle bin and can be recovered from there."), status::delete_here_path(folder)),
+        (true, false) => (format!("Send this PC's copies of the {held} files removed from {folder} on the server to the server again?"), status::send_again_path(folder)),
     };
     if ask(&q) {
         let _ = std::fs::write(&path, b"from the tray app\n");
@@ -176,9 +181,10 @@ fn ask(question: &str) -> bool {
     unsafe { MessageBoxW(std::ptr::null_mut(), q.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
 }
 
-/// The first folder with held deletes: (name, files).
-fn held_folder(v: &View) -> Option<(String, u64)> {
-    v.status.as_ref()?.folder.iter().find(|f| f.held > 0).map(|f| (f.name.clone(), f.held))
+/// The first folder with held deletes: (name, files, held on this PC rather than on the server).
+fn held_folder(v: &View) -> Option<(String, u64, bool)> {
+    let s = v.status.as_ref()?;
+    s.folder.iter().find(|f| f.held > 0).map(|f| (f.name.clone(), f.held, false)).or_else(|| s.folder.iter().find(|f| f.held_here > 0).map(|f| (f.name.clone(), f.held_here, true)))
 }
 
 fn open(path: &str) {
@@ -304,8 +310,8 @@ fn run_tray() {
                     open(&f);
                 }
             } else if id == del_held.id() || id == restore_held.id() {
-                if let Some((name, n)) = held_folder(&v) {
-                    resolve_held(&name, n, id == del_held.id());
+                if let Some((name, n, here)) = held_folder(&v) {
+                    resolve_held(&name, n, here, id == del_held.id());
                 }
             } else if id == log.id() {
                 open(&status::log_path().display().to_string());
@@ -593,7 +599,7 @@ impl eframe::App for StatusWindow {
                     ui.horizontal(|ui| {
                         let light = if f.syncing {
                             Light::Syncing
-                        } else if f.held > 0 || !f.busy.is_empty() {
+                        } else if f.held > 0 || f.held_here > 0 || !f.busy.is_empty() {
                             Light::Paused
                         } else if !f.last_error.is_empty() {
                             Light::Trouble
@@ -621,12 +627,28 @@ impl eframe::App for StatusWindow {
                             ui.label(RichText::new("You asked to confirm deleting this many at once (Options). What should happen?").weak());
                             ui.horizontal(|ui| {
                                 if ui.add_enabled(self.v.running, egui::Button::new("Delete them on the server too")).clicked() {
-                                    resolve_held(&f.name, f.held, true);
+                                    resolve_held(&f.name, f.held, false, true);
                                 }
                                 if ui.add_enabled(self.v.running, egui::Button::new("Restore them to this PC")).clicked() {
-                                    resolve_held(&f.name, f.held, false);
+                                    resolve_held(&f.name, f.held, false, false);
                                 }
                                 ui.label(RichText::new("or leave it: they stay on the server").weak().small());
+                            });
+                        });
+                    }
+                    if f.held_here > 0 && !f.syncing {
+                        egui::Frame::new().fill(Light::Paused.color().gamma_multiply(0.18)).corner_radius(4.0).inner_margin(8.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(format!("{} files deleted on the server are still on this PC.", f.held_here)).strong());
+                            ui.label(RichText::new("The server's folder lost nearly all its files at once. What should happen?").weak());
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(self.v.running, egui::Button::new("Delete them here too")).clicked() {
+                                    resolve_held(&f.name, f.held_here, true, true);
+                                }
+                                if ui.add_enabled(self.v.running, egui::Button::new("Send them to the server again")).clicked() {
+                                    resolve_held(&f.name, f.held_here, true, false);
+                                }
+                                ui.label(RichText::new("or leave it: they stay on this PC").weak().small());
                             });
                         });
                     }

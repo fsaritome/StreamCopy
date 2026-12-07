@@ -30,6 +30,10 @@ pub struct Scan {
     pub is_file: bool,
     pub entries: Vec<LocalEntry>,
     pub skipped_special: usize,
+    /// What the scan could not read, relative to the root: a subfolder that could not be listed (or only in part), an
+    /// entry whose type could not be read. What lies below is missing from `entries`, which says nothing about whether
+    /// it exists: a two-way sync must not take it for deleted.
+    pub unreadable: Vec<String>,
 }
 
 impl Scan {
@@ -135,7 +139,7 @@ pub fn scan_only(src: &Path, rels: &[String]) -> Result<Scan> {
         bail!("too many files for one job");
     }
     entries.sort_unstable_by(|a, b| a.e.path.split('/').cmp(b.e.path.split('/')));
-    Ok(Scan { root: src.to_path_buf(), is_file: false, entries, skipped_special: 0 })
+    Ok(Scan { root: src.to_path_buf(), is_file: false, entries, skipped_special: 0, unreadable: Vec::new() })
 }
 
 pub fn scan(src: &Path) -> Result<Scan> {
@@ -148,16 +152,17 @@ pub fn scan(src: &Path) -> Result<Scan> {
             is_file: true,
             entries: vec![LocalEntry { e, local: src.to_path_buf(), disk_key: 0 }],
             skipped_special: 0,
+            unreadable: Vec::new(),
         });
     }
-    let (mut entries, skipped_special) = scan_tree(src, SCAN_THREADS)?;
+    let (mut entries, skipped_special, unreadable) = scan_tree(src, SCAN_THREADS)?;
     if entries.len() >= END_OF_STREAM as usize {
         bail!("too many files for one job");
     }
     // Workers finish folders in any order; sort by path components so the result is deterministic and every
     // folder comes before its contents (as with a sequential walk).
     entries.sort_unstable_by(|a, b| a.e.path.split('/').cmp(b.e.path.split('/')));
-    Ok(Scan { root: src.to_path_buf(), is_file: false, entries, skipped_special })
+    Ok(Scan { root: src.to_path_buf(), is_file: false, entries, skipped_special, unreadable })
 }
 
 /// Folders listed in parallel. Measured on TEST-A (85,513 files, 37,897 folders): a sequential walk took 3.0 s,
@@ -169,13 +174,14 @@ const SCAN_THREADS: usize = 16;
 struct Found {
     entries: Vec<LocalEntry>,
     skipped: usize,
+    unreadable: Vec<String>,
     error: Option<anyhow::Error>,
 }
 
 /// Walks `src` with `threads` workers sharing a queue of folders. Special files are skipped, and symbolic links on
 /// Windows (on Unix they go along as links),
 /// unreadable folders give a warning (like the sequential walk did), a non-Unicode path is an error.
-fn scan_tree(src: &Path, threads: usize) -> Result<(Vec<LocalEntry>, usize)> {
+fn scan_tree(src: &Path, threads: usize) -> Result<(Vec<LocalEntry>, usize, Vec<String>)> {
     let (tx, rx) = crossbeam_channel::unbounded::<PathBuf>();
     // Folders queued or being listed; the walk is over when it drops to 0.
     let pending = AtomicUsize::new(1);
@@ -212,15 +218,22 @@ fn scan_tree(src: &Path, threads: usize) -> Result<(Vec<LocalEntry>, usize)> {
         workers.into_iter().map(|w| w.join().unwrap()).collect()
     });
     let mut entries = Vec::with_capacity(found.iter().map(|f| f.entries.len()).sum());
-    let mut skipped = 0;
+    let (mut skipped, mut unreadable) = (0, Vec::new());
     for f in found {
         if let Some(e) = f.error {
             return Err(e);
         }
         entries.extend(f.entries);
         skipped += f.skipped;
+        unreadable.extend(f.unreadable);
     }
-    Ok((entries, skipped))
+    unreadable.sort();
+    Ok((entries, skipped, unreadable))
+}
+
+/// `p` below `src` as a manifest path (`/`-separated; "" for `src` itself).
+fn rel_of(src: &Path, p: &Path) -> String {
+    p.strip_prefix(src).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default()
 }
 
 /// Lists one folder: records its files and subfolders, and queues the subfolders with `queue`.
@@ -231,6 +244,7 @@ fn scan_dir(src: &Path, dir: &Path, f: &mut Found, queue: &dyn Fn(PathBuf)) -> R
         Err(e) if dir == src => bail!("cannot read {}: {e}", dir.display()),
         Err(e) => {
             eprintln!("warning: {}: {e}", dir.display());
+            f.unreadable.push(rel_of(src, dir));
             return Ok(());
         }
     };
@@ -241,7 +255,8 @@ fn scan_dir(src: &Path, dir: &Path, f: &mut Found, queue: &dyn Fn(PathBuf)) -> R
             Ok(e) => e,
             Err(e) => {
                 eprintln!("warning: {}: {e}", dir.display());
-                continue;
+                f.unreadable.push(rel_of(src, dir));
+                break;
             }
         };
         let path = ent.path();
@@ -249,6 +264,7 @@ fn scan_dir(src: &Path, dir: &Path, f: &mut Found, queue: &dyn Fn(PathBuf)) -> R
             Ok(t) => t,
             Err(e) => {
                 eprintln!("warning: {}: {e}", path.display());
+                f.unreadable.push(rel_of(src, &path));
                 continue;
             }
         };
@@ -792,7 +808,10 @@ pub fn start_readers(ctx: Arc<SourceCtx>, q: Arc<Queue>, tuner: Arc<Tuner>) -> (
 }
 
 fn read_loop(me: usize, ctx: &SourceCtx, q: &Queue, tx: &Sender<Item>, tuner: &Tuner) {
-    let _user = ctx.user.get().and_then(|u| u.enter().map_err(|e| eprintln!("{e:#}")).ok());
+    // Readers read as the signed-in user. One that cannot become the user reads nothing: its files are reported as
+    // errors (and it tries again at the next batch) instead of being read with the service's rights.
+    let mut user: Option<Option<crate::auth::Act>> = None;
+    let mut told = false;
     let mut cached: Option<(u32, File)> = None;
     loop {
         while !tuner.is_active(me) {
@@ -802,6 +821,24 @@ fn read_loop(me: usize, ctx: &SourceCtx, q: &Queue, tx: &Sender<Item>, tuner: &T
             std::thread::sleep(Duration::from_millis(50));
         }
         let Some(batch) = q.next_batch() else { return };
+        if user.is_none() {
+            match ctx.user.get().map(|u| u.enter()).transpose() {
+                Ok(a) => user = Some(a),
+                Err(e) => {
+                    if !told {
+                        eprintln!("{e:#}");
+                        told = true;
+                    }
+                    for job in batch {
+                        let idx = match *job {
+                            Work::Whole(idx) | Work::Part { idx, .. } => idx,
+                        };
+                        ctx.error(format!("{}: not read: {e:#}", ctx.entries[idx as usize].e.path));
+                    }
+                    continue;
+                }
+            }
+        }
         for job in batch {
             let item = match *job {
                 Work::Whole(idx) => {
@@ -1058,6 +1095,34 @@ mod tests {
         assert!(queue.done() && queue.next_batch().is_none());
     }
 
+    #[test]
+    fn a_reader_that_cannot_become_the_user_reads_nothing() {
+        // Before 0.28.1 the reader printed the error and read the files with the service's rights.
+        let Some(nobody) = crate::auth::Identity::unusable() else { return }; // root can act as anyone
+        let dir = std::env::temp_dir().join(format!("scopy-test-reader-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut local = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("f{i}.txt"));
+            fs::write(&p, b"data").unwrap();
+            local.push(LocalEntry { e: file(&format!("f{i}.txt"), 4), local: p, disk_key: 0 });
+        }
+        let manifest: Vec<Entry> = local.iter().map(|l| l.e.clone()).collect();
+        let queue = Arc::new(build_queue(&manifest, &all(&manifest), ORDER_SMALL_FIRST, None));
+        let ctx = Arc::new(SourceCtx::new(Arc::new(local), 0, Vec::new(), false, Arc::new(Progress::default())));
+        let _ = ctx.user.set(Arc::new(nobody));
+        let (feed, readers) = start_readers(ctx.clone(), queue, Arc::new(Tuner::fixed(1)));
+        let got: Vec<Item> = feed.iter().collect();
+        for h in readers {
+            h.join().unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(got.is_empty(), "read without being the user");
+        let errors = ctx.errors.lock().unwrap().clone();
+        assert_eq!(errors.iter().filter(|e| e.contains("not read")).count(), 3, "{errors:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_scan_keeps_modes_and_links_without_following_them() {
@@ -1094,7 +1159,8 @@ mod tests {
             }
         }
         let one = scan(&root).unwrap();
-        let (mut many, skipped) = scan_tree(&root, 8).unwrap();
+        let (mut many, skipped, unreadable) = scan_tree(&root, 8).unwrap();
+        assert!(unreadable.is_empty());
         many.sort_unstable_by(|a, b| a.e.path.split('/').cmp(b.e.path.split('/')));
         fs::remove_dir_all(&root).unwrap();
         // 6 + 24 + 24 folders, 120 files.

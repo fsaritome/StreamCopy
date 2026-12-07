@@ -20,10 +20,21 @@ pub const DEFAULT_SOCKET: &str = "/run/scopy/token.sock";
 pub const LIFETIME: Duration = Duration::from_secs(12 * 3600);
 /// Tokens kept per user; asking again beyond that forgets the oldest.
 const PER_USER: usize = 32;
+/// How long a token's user and groups are taken as read (they were kept for the token's whole
+/// 12 hours, so removing someone from a group took effect only with their next token). After this the user database
+/// is read again when the token is used; a user who is gone by then loses the token.
+const REFRESH: Duration = Duration::from_secs(300);
+
+struct Held {
+    user: Arc<Identity>,
+    until: Instant,
+    read: Instant,
+}
 
 pub struct Tokens {
-    map: Mutex<HashMap<String, (Arc<Identity>, Instant)>>,
+    map: Mutex<HashMap<String, Held>>,
     lifetime: Duration,
+    refresh: Duration,
 }
 
 impl Default for Tokens {
@@ -35,7 +46,7 @@ impl Default for Tokens {
 impl Tokens {
     /// Tokens accepted for `lifetime` (`LIFETIME` except in tests: `serve --token-lifetime`).
     pub fn new(lifetime: Duration) -> Self {
-        Tokens { map: Default::default(), lifetime }
+        Tokens { map: Default::default(), lifetime, refresh: REFRESH }
     }
 
     /// A new token for `user`.
@@ -43,22 +54,45 @@ impl Tokens {
         let token = crate::util::random_hex(32);
         let mut m = self.map.lock().unwrap();
         let now = Instant::now();
-        m.retain(|_, (_, until)| *until > now);
-        let mut mine: Vec<(String, Instant)> = m.iter().filter(|(_, (u, _))| u.uid == user.uid).map(|(t, (_, until))| (t.clone(), *until)).collect();
+        m.retain(|_, h| h.until > now);
+        let mut mine: Vec<(String, Instant)> = m.iter().filter(|(_, h)| h.user.uid == user.uid).map(|(t, h)| (t.clone(), h.until)).collect();
         if mine.len() >= PER_USER {
             mine.sort_by_key(|(_, until)| *until);
             for (t, _) in &mine[..=mine.len() - PER_USER] {
                 m.remove(t);
             }
         }
-        m.insert(token.clone(), (Arc::new(user), now + self.lifetime));
+        m.insert(token.clone(), Held { user: Arc::new(user), until: now + self.lifetime, read: now });
         token
     }
 
-    /// The user a token was issued to, while it is valid.
+    /// The user a token was issued to, while it is valid, with groups at most `REFRESH` old.
     pub fn check(&self, token: &str) -> Option<Arc<Identity>> {
-        let m = self.map.lock().unwrap();
-        m.get(token).filter(|(_, until)| *until > Instant::now()).map(|(u, _)| u.clone())
+        let now = Instant::now();
+        let (user, read) = {
+            let m = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = m.get(token).filter(|h| h.until > now)?;
+            (h.user.clone(), h.read)
+        };
+        if now.duration_since(read) < self.refresh {
+            return Some(user);
+        }
+        // Outside the lock: the user database may take a moment (it is a file read for the static binary).
+        let fresh = Identity::for_uid(user.uid).ok().map(Arc::new);
+        let mut m = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &fresh {
+            Some(u) => {
+                if let Some(h) = m.get_mut(token) {
+                    h.user = u.clone();
+                    h.read = now;
+                }
+            }
+            None => {
+                m.remove(token);
+                crate::logln!("token of uid {} dropped: no longer a known user", user.uid);
+            }
+        }
+        fresh
     }
 }
 
@@ -158,6 +192,23 @@ mod tests {
         }
         assert!(t.check(&first).is_none(), "the oldest token of a user beyond the limit is forgotten");
         assert!(t.check(&a).is_some(), "other users' tokens stay");
+    }
+
+    #[test]
+    fn a_token_reads_its_users_groups_again_after_a_while() {
+        let mut t = Tokens::default();
+        t.refresh = Duration::ZERO;
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let stale = Identity { user: "old name".into(), uid: me, gid: me, groups: vec![] };
+        let a = t.issue(stale);
+        let now = t.check(&a).unwrap();
+        assert_eq!(now.uid, me);
+        assert_ne!(now.user, "old name", "read again from the user database");
+        assert!(!now.groups.is_empty(), "groups read again: {:?}", now.groups);
+        let gone = t.issue(user(3_999_999_999));
+        assert!(t.check(&gone).is_none(), "a user no longer in the database loses the token");
+        assert!(t.check(&gone).is_none(), "and stays out");
     }
 
     #[test]

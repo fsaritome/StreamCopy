@@ -330,6 +330,131 @@ pub fn open_to_look(path: &Path) -> io::Result<File> {
     }
 }
 
+/// How many names (hard links) an open file has, and its number on its volume (file index / inode).
+pub fn links_and_index(f: &File) -> io::Result<(u32, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        // SAFETY: a plain-data struct, filled in by the call; the handle is open for the lifetime of `f`.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.nNumberOfLinks, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = f.metadata()?;
+        Ok((md.nlink() as u32, md.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = f;
+        Ok((1, 0))
+    }
+}
+
+/// Linux: whether a file carries extended attributes a new file would not get (POSIX ACLs, Samba's NTACL or DOS
+/// attributes, user attributes). The SELinux label is not counted: a new file in the folder gets its own. True when
+/// it cannot be told.
+#[cfg(target_os = "linux")]
+pub fn has_extra_attrs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: `c` is NUL-terminated and outlives the calls; the buffer is writable for the length passed.
+    let n = unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return n < 0;
+    }
+    let mut buf = vec![0u8; n as usize + 256];
+    let n = unsafe { libc::llistxattr(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return true;
+    }
+    buf[..n as usize].split(|&b| b == 0).any(|name| !name.is_empty() && name != b"security.selinux")
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn has_extra_attrs(_path: &Path) -> bool {
+    true
+}
+
+/// Puts the finished file `from` in the place of the existing file `to`. Windows: `ReplaceFileW`, which keeps what
+/// belongs to the old file rather than to its contents (its ACL, attributes, creation time, named streams, short name).
+/// Elsewhere a rename; the caller has given `from` the old file's mode, owner and group.
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (to_w, from_w) = (wide(to), wide(from));
+        const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
+        // SAFETY: both names are NUL-terminated UTF-16 strings that outlive the call; no backup file, no flags.
+        if unsafe { ReplaceFileW(to_w.as_ptr(), from_w.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null()) } == 0 {
+            let e = io::Error::last_os_error();
+            // Without a backup name this means the old file is already gone and the new one still has its own name.
+            if e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT) {
+                return fs::rename(from, to);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Renames `from` to `to` only if nothing is at `to` (`AlreadyExists` otherwise), in one step: a check before a
+/// plain rename leaves a moment in which a file made at `to` is replaced. Windows: MoveFileExW
+/// without MOVEFILE_REPLACE_EXISTING; Linux: renameat2 with RENAME_NOREPLACE (a file system without it: check, then
+/// rename, as before). A rename that only changes the case of a name on Windows finds its own target and is allowed.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let (from_w, to_w) = (wide(from), wide(to));
+        // SAFETY: both names are NUL-terminated UTF-16 strings that outlive the call. Flags 0: no replace, same volume.
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+        let (f, t) = (c(from)?, c(to)?);
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        // SAFETY: two NUL-terminated paths that outlive the call; AT_FDCWD resolves them like rename(2).
+        let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), RENAME_NOREPLACE) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(e);
+        }
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
+    }
+}
+
 #[cfg(windows)]
 pub fn set_attrs(path: &Path, attrs: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -431,17 +556,38 @@ pub fn file_id(md: &fs::Metadata) -> u64 {
 /// Physical memory currently available to applications, in bytes (None if unknown).
 #[cfg(windows)]
 pub fn available_memory() -> Option<u64> {
+    memory_status().map(|st| st.ullAvailPhys)
+}
+
+/// The machine's physical memory, in bytes (None if unknown).
+#[cfg(windows)]
+pub fn total_memory() -> Option<u64> {
+    memory_status().map(|st| st.ullTotalPhys)
+}
+
+#[cfg(windows)]
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: MEMORYSTATUSEX is plain data; dwLength must be set before the call.
     let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st.ullAvailPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st)
 }
 
 #[cfg(not(windows))]
 pub fn available_memory() -> Option<u64> {
+    meminfo("MemAvailable:")
+}
+
+#[cfg(not(windows))]
+pub fn total_memory() -> Option<u64> {
+    meminfo("MemTotal:")
+}
+
+#[cfg(not(windows))]
+fn meminfo(key: &str) -> Option<u64> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let line = text.lines().find(|l| l.starts_with(key))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
@@ -454,10 +600,19 @@ pub fn flush_volume(path: &Path) -> io::Result<()> {
     open_volume(path)?.sync_all()
 }
 
+/// Opens a folder for syncfs: only a folder (O_DIRECTORY fails before opening anything else), without waiting
+/// (O_NONBLOCK). The daemon runs this as root on a path its user owns: a plain open of a pipe swapped in for the
+/// folder hung the thread, and a device's open can have side effects.
+#[cfg(target_os = "linux")]
+fn open_dir_for_sync(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK).open(path)
+}
+
 #[cfg(target_os = "linux")]
 pub fn flush_volume(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let dir = File::open(path)?;
+    let dir = open_dir_for_sync(path)?;
     // SAFETY: syncfs takes any open descriptor on the file system; `dir` stays open for the call.
     if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
         Ok(())
@@ -477,7 +632,7 @@ pub fn volume_flush_allowed(path: &Path) -> bool {
 pub fn volume_flush_allowed(path: &Path) -> bool {
     // The destination may not exist yet (its folders are created while data flows): the nearest folder that does
     // is on the same file system for syncfs (a mount point below it would be created by us, so it can't be one).
-    path.ancestors().any(|p| File::open(p).is_ok())
+    path.ancestors().any(|p| open_dir_for_sync(p).is_ok())
 }
 
 #[cfg(windows)]
@@ -507,6 +662,92 @@ fn open_volume(_path: &Path) -> io::Result<File> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no volume flush on this platform; syncing files one by one"))
 }
 
+/// How far apart two modification times may be and still count as the same, for files on the file system of `path`
+///: FAT and exFAT keep times in steps of 2 s, so a 1 ms window copied everything again on every
+/// run. Elsewhere 1 ms (scopy sets times exactly; the window only absorbs rounding to the file system's tick).
+pub fn mtime_window(path: &Path) -> i64 {
+    if coarse_times(path) {
+        2_000_000_000
+    } else {
+        1_000_000
+    }
+}
+
+#[cfg(windows)]
+fn coarse_times(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 1024];
+    let mut fs_name = [0u16; 64];
+    // SAFETY: every buffer is valid for the length passed; the null pointers are optional outputs.
+    let ok = unsafe {
+        GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            ) != 0
+    };
+    let name = String::from_utf16_lossy(&fs_name[..fs_name.iter().position(|&c| c == 0).unwrap_or(0)]).to_ascii_uppercase();
+    ok && (name.starts_with("FAT") || name == "EXFAT")
+}
+
+#[cfg(target_os = "linux")]
+fn coarse_times(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: i64 = 0x2011_bab0;
+    // The path may not exist yet: the nearest folder that does is on the same file system.
+    path.ancestors()
+        .find_map(|p| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: an all-zero statfs is valid; `c` is a NUL-terminated path and `s` a writable statfs.
+            let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+            (unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0).then(|| matches!(s.f_type as i64, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn coarse_times(_path: &Path) -> bool {
+    false
+}
+
+/// Windows: marks a file sparse, or not. A big file's chunks arrive in any order; NTFS fills
+/// the gap between the data written so far and a write beyond it with zeros, and those zeros reach the disk: TEST-B
+/// wrote 1.75 x a 7.1 GB file's size (1.00 x for the same file written in order). In a sparse file a gap is a hole
+/// until its chunk comes. Once every chunk is there the flag goes again (no holes are left, so that is quick).
+/// Other systems: nothing to do (a gap is a hole anyway). Fails on file systems without sparse files (FAT).
+#[cfg(windows)]
+pub fn set_sparse(f: &File, on: bool) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    // FILE_SET_SPARSE_BUFFER: one BOOLEAN.
+    let flag: u8 = on as u8;
+    let mut got = 0u32;
+    // SAFETY: the handle is open for the call; the input buffer is one byte as passed, no output buffer.
+    let ok = unsafe {
+        DeviceIoControl(f.as_raw_handle() as _, FSCTL_SET_SPARSE, (&flag as *const u8).cast(), 1, std::ptr::null_mut(), 0, &mut got, std::ptr::null_mut())
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_sparse(_f: &File, _on: bool) -> io::Result<()> {
+    Ok(())
+}
+
 /// Removes the read-only flag so an existing file can be overwritten or replaced.
 pub fn clear_readonly(path: &Path) -> io::Result<()> {
     let md = fs::metadata(path)?;
@@ -519,10 +760,63 @@ pub fn clear_readonly(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::fs::MetadataExt;
+
+    #[test]
+    fn a_part_file_is_sparse_only_while_its_chunks_arrive() {
+        // Sparse only while the chunks arrive; and the normal time window on a normal disk.
+        const SPARSE: u32 = 0x200;
+        let dir = std::env::temp_dir().join(format!("scopy-test-{}", crate::util::random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(mtime_window(&dir), 1_000_000);
+        let p = dir.join("big.part");
+        let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).unwrap();
+        set_sparse(&f, true).unwrap();
+        f.set_len(64 << 20).unwrap();
+        // The last chunk first.
+        f.seek(SeekFrom::Start((64 << 20) - 4)).unwrap();
+        f.write_all(b"last").unwrap();
+        assert_ne!(fs::metadata(&p).unwrap().file_attributes() & SPARSE, 0);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&vec![7u8; (64 << 20) - 4]).unwrap();
+        set_sparse(&f, false).unwrap();
+        drop(f);
+        assert_eq!(fs::metadata(&p).unwrap().file_attributes() & SPARSE, 0);
+        let data = fs::read(&p).unwrap();
+        assert_eq!(data.len(), 64 << 20);
+        assert!(data[..(64 << 20) - 4].iter().all(|&b| b == 7));
+        assert_eq!(&data[(64 << 20) - 4..], b"last");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::proto::{Entry, ENTRY_FILE, MODE_SET};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_volume_flush_opens_only_a_folder() {
+        // Before 0.28.3 a pipe in place of the destination made the flush (as root) wait for a
+        // writer for ever.
+        let dir = std::env::temp_dir().join(format!("scopy-test-{}", crate::util::random_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || tx.send(flush_volume(&p).is_err()).unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "the flush opened the pipe or hung");
+        assert!(flush_volume(&dir).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn owners_are_matched_by_name_and_unknown_or_root_ones_keep_their_number() {

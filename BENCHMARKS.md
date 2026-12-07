@@ -91,7 +91,11 @@ Hard resets of a VM (like pulling the plug: the write cache is lost), then every
 | receiver reset, client waiting | the client gives up within 22–49 s instead of hanging |
 | the pulling PC reset during `scopy get` | the repeat fetched everything again; identical |
 | Linux SSH mode and Linux daemon (5 + 3 resets) | all identical |
-| **sync**, Windows and Linux: reset during an upload, during a download, 1 s after a folder delete, and right after the server moved a deleted folder into its recycle bin | all PASS on 0.26.1 (both sides identical, deleted files stay deleted) |
+| **sync**, Windows and Linux: reset during an upload, during a download, 1 s after a folder delete, and right after the server moved a deleted folder into its recycle bin | all PASS on 0.26.1, again on 0.28.10 (Linux) |
+| the Linux PC reset while its sync agent uploads / downloads | PASS on 0.28.9 (its state and cached listing are checked after a crash) |
+| receiver reset during a copy that **replaces** 100,000 existing files; every file must be its old or its new version | 0.28.7: 1 file with neither (the rename reached the disk before the data); **0.28.9: 0** (data flushed before the names change) |
+| Windows receiver reset in the middle of a 7.1 GB file (sparse part file, 0.28.11) | the repeat re-sent it; identical, not sparse |
+| Windows receiver reset during 200 small jobs one after the other (per-file flush, 0.28.12) | every job the client saw finish is on the receiver, identical |
 
 What the sync crash tests found and fixed (0.25–0.26): files a reset left zero-filled with the right size and time
 were taken as synced (now the server lists the files of interrupted jobs and the PC sends them again); confirmed
@@ -99,6 +103,15 @@ deletes still in the server's write cache came back (now flushed before confirmi
 dead connection (`TCP_USER_TIMEOUT` on Linux); a folder renamed on the server during a download sent half of it
 back. A further test wrote files on the server the way a big copy does (final size first, data over a few seconds)
 while the agent synced: 18 of 20 became conflict copies with 0.26.0, none with 0.26.1.
+
+## Changes measured in 0.28.x
+
+| | before | after |
+|---|---|---|
+| 7.1 GB file to a Windows receiver: bytes the disk wrote (chunks arrive out of order; NTFS zero-filled the gaps) | 1.75 × the file, 19 s | **1.006 ×, 12–13 s** (0.28.11, sparse part file) |
+| 10-file job while another writer's 16 GB are in the receiver's cache: end-of-job flush | up to 4.5 s (whole volume) | **≤ 0.10 s** (0.28.12, Windows: small jobs flush their own files) |
+| copy to a FAT32 target, run again with nothing changed | all 2,000 files sent again | **all skipped** (0.28.10: 2 s time window on FAT/exFAT) |
+| replacing existing small files on Linux (ext4) | ~12,000 files/s, in place | ~7,000 files/s, each file old or new after a crash (0.28.9) |
 
 ## Linux
 

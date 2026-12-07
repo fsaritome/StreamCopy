@@ -51,6 +51,9 @@ pub struct FolderStatus {
     /// Files removed on the PC that the receiver kept (more than the guard allows); 0 = nothing held.
     #[serde(default)]
     pub held: u64,
+    /// Files deleted on the server that this PC keeps until the user decides (nearly the whole folder at once).
+    #[serde(default)]
+    pub held_here: u64,
     /// The receiver's note on the last round (why something was held).
     #[serde(default)]
     pub note: String,
@@ -142,6 +145,18 @@ pub fn confirm_path(folder: &str) -> PathBuf {
 }
 
 /// Tray app → agent: "restore them to this PC" (the next round pulls the server's copy back first).
+/// Tray app / `scopy sync decide` → agent: files deleted on the server that the agent keeps here (a round would have
+/// deleted nearly the whole folder) are deleted here too.
+pub fn delete_here_path(folder: &str) -> PathBuf {
+    dir().join(format!("delete-here.{folder}"))
+}
+
+/// Tray app / `scopy sync decide` → agent: files deleted on the server that the agent keeps here go to the server again.
+pub fn send_again_path(folder: &str) -> PathBuf {
+    dir().join(format!("send-again.{folder}"))
+}
+
+/// Tray app / `scopy sync decide` → agent: files deleted on this PC that the server keeps come back to this PC.
 pub fn restore_path(folder: &str) -> PathBuf {
     dir().join(format!("restore-held.{folder}"))
 }
